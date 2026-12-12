@@ -203,7 +203,7 @@ class MetaculusClient:
             if qtype not in cls.SUPPORTED_TYPES:
                 continue
             q_status = str(q.get("status") or "").lower()
-            if q_status and q_status != "open":
+            if q_status in {"closed", "resolved"}:
                 continue
             close_raw = q.get("scheduled_close_time") or q.get("actual_close_time")
             if close_raw:

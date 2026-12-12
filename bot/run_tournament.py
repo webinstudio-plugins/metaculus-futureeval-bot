@@ -182,8 +182,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     len(evidence.context_snippets),
                 )
             except Exception as exc:
-                logger.exception("Error processing post=%s q=%s: %s", q.post_id, q.question_id, exc)
-                summary["errors"] += 1
+                err_text = str(exc)
+                if "already closed to forecasting" in err_text or "HTTP 405" in err_text:
+                    logger.info("Skipping closed question post=%s q=%s: %s", q.post_id, q.question_id, err_text)
+                    summary["skipped"] += 1
+                else:
+                    logger.exception("Error processing post=%s q=%s: %s", q.post_id, q.question_id, exc)
+                    summary["errors"] += 1
 
     print("\n=== RUN SUMMARY ===")
     print(json.dumps(summary, indent=2))

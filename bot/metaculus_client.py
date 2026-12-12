@@ -12,6 +12,7 @@ Verified live against https://www.metaculus.com/api/ on 2026-12-12:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import logging
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -196,10 +197,24 @@ class MetaculusClient:
                 raw_questions.append(merged)
 
         parsed: List[MetaculusQuestion] = []
+        now_utc = datetime.now(timezone.utc)
         for q in raw_questions:
             qtype = str(q.get("type") or "").lower()
             if qtype not in cls.SUPPORTED_TYPES:
                 continue
+            q_status = str(q.get("status") or "").lower()
+            if q_status and q_status != "open":
+                continue
+            close_raw = q.get("scheduled_close_time") or q.get("actual_close_time")
+            if close_raw:
+                try:
+                    close_dt = datetime.fromisoformat(str(close_raw).replace("Z", "+00:00"))
+                    if close_dt.tzinfo is None:
+                        close_dt = close_dt.replace(tzinfo=timezone.utc)
+                    if close_dt <= now_utc:
+                        continue
+                except ValueError:
+                    pass
 
             scaling_raw = q.get("scaling") or {}
             scaling = QuestionScaling(

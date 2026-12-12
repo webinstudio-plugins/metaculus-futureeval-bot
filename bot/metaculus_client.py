@@ -76,7 +76,8 @@ class MetaculusClient:
         url = f"{self.base_url}/{path.lstrip('/')}"
         last_exc: Optional[Exception] = None
 
-        for attempt in range(self.config.max_retries):
+        max_attempts = max(self.config.max_retries, 5)
+        for attempt in range(max_attempts):
             self._rate_limit()
             try:
                 resp = self.session.request(
@@ -88,7 +89,14 @@ class MetaculusClient:
                     timeout=self.config.request_timeout_sec,
                 )
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    backoff = (2 ** attempt) * 1.5
+                    retry_after_raw = resp.headers.get("Retry-After")
+                    if resp.status_code == 429:
+                        try:
+                            backoff = max(5.0, float(retry_after_raw)) if retry_after_raw else min(45.0, 5.0 * (2 ** attempt))
+                        except ValueError:
+                            backoff = min(45.0, 5.0 * (2 ** attempt))
+                    else:
+                        backoff = (2 ** attempt) * 1.5
                     logger.warning(
                         "Metaculus %s %s returned %s; retrying in %.1fs",
                         method,

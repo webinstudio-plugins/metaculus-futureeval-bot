@@ -15,9 +15,9 @@ on:
           - dry-run
           - live
       tournaments:
-        description: "Comma-separated tournament slugs (default: fall-futureeval-2026,minibench)"
+        description: "Comma-separated tournament slugs (default: fall-futureeval-2026,minibench,market-pulse-26q4)"
         required: false
-        default: "fall-futureeval-2026,minibench"
+        default: "fall-futureeval-2026,minibench,market-pulse-26q4"
       max_questions:
         description: "Max questions per tournament per run"
         required: false
@@ -73,7 +73,7 @@ jobs:
             fi
           fi
 
-          TOURNAMENTS="${{ github.event.inputs.tournaments || 'fall-futureeval-2026,minibench' }}"
+          TOURNAMENTS="${{ github.event.inputs.tournaments || 'fall-futureeval-2026,minibench,market-pulse-26q4' }}"
           MAX_Q="${{ github.event.inputs.max_questions || '25' }}"
 
           ARGS=""

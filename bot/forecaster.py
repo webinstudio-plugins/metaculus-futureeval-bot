@@ -1,0 +1,688 @@
+"""Multi-model LLM ensemble + zero-API-cost statistical/market calibration forecaster.
+
+Features:
+- Pluggable multi-provider LLM support (OpenAI, Anthropic, Gemini, OpenRouter) via lightweight HTTP
+- Zero-API-cost statistical + prediction-market calibration fallback for instant local testing & backtesting
+- Mathematical aggregation: log-odds pooling + Platt/Neyman extremizing + [0.01, 0.99] hard clamping
+- Exact Metaculus 201-point / discrete CDF generation & Dirichlet-smoothed multiple-choice simplex
+- Strict per-run USD cost guardrail (`MAX_USD_PER_RUN`) with automatic graceful degradation
+- Structured JSONL audit ledger & FutureEval-compliant reasoning markdown
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import requests
+from scipy.stats import norm
+
+from .calibration import (
+    build_cdf_from_quantiles,
+    clamp_probability,
+    compute_cdf_xaxis,
+    log_odds_pool,
+    normalize_multiple_choice,
+    pool_multiple_choice,
+    standardize_metaculus_cdf,
+)
+from .config import BotConfig, MODEL_PRICING_PER_1M
+from .metaculus_client import MetaculusClient
+from .models import (
+    ComponentEstimate,
+    EvidenceBundle,
+    ForecastOutput,
+    MetaculusQuestion,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+def estimate_token_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
+    """Compute conservative USD cost estimate for guardrail tracking."""
+    key = model.split("/")[-1]
+    rates = MODEL_PRICING_PER_1M.get(key, MODEL_PRICING_PER_1M["default"])
+    return (input_tokens * rates["input"] + output_tokens * rates["output"]) / 1_000_000.0
+
+
+def extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Robustly parse a JSON object from LLM text (handles markdown code fences)."""
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    candidates = [fenced.group(1)] if fenced else []
+    brace_match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    if brace_match:
+        candidates.append(brace_match.group(0))
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+class LLMProviderRouter:
+    """Zero-dependency HTTP caller for OpenAI, Anthropic, Gemini, and OpenRouter."""
+
+    def __init__(self, config: BotConfig) -> None:
+        self.config = config
+        self.session = requests.Session()
+
+    def call_json(
+        self,
+        provider: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int, float]:
+        """Call a configured LLM and return `(text, input_tokens, output_tokens, cost_usd)`."""
+        provider = provider.lower()
+        if provider == "openai":
+            return self._call_openai_compat(
+                url="https://api.openai.com/v1/chat/completions",
+                api_key=self.config.openai_api_key,
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+        if provider == "openrouter":
+            return self._call_openai_compat(
+                url="https://openrouter.ai/api/v1/chat/completions",
+                api_key=self.config.openrouter_api_key,
+                model=model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+        if provider == "anthropic":
+            return self._call_anthropic(model, system_prompt, user_prompt)
+        if provider == "gemini":
+            return self._call_gemini(model, system_prompt, user_prompt)
+        raise ValueError(f"Unsupported LLM provider: {provider}")
+
+    def _call_openai_compat(
+        self,
+        url: str,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int, float]:
+        if not api_key:
+            raise RuntimeError("Missing API key for OpenAI-compatible provider")
+        resp = self.session.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "temperature": 0.2,
+                "max_tokens": 900,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            timeout=45.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or len(user_prompt) // 4)
+        out_tok = int(usage.get("completion_tokens") or len(text) // 4)
+        return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
+
+    def _call_anthropic(
+        self,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int, float]:
+        if not self.config.anthropic_api_key:
+            raise RuntimeError("Missing ANTHROPIC_API_KEY")
+        resp = self.session.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": self.config.anthropic_api_key,
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "max_tokens": 900,
+                "temperature": 0.2,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            },
+            timeout=45.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        blocks = data.get("content") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("input_tokens") or len(user_prompt) // 4)
+        out_tok = int(usage.get("output_tokens") or len(text) // 4)
+        return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
+
+    def _call_gemini(
+        self,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int, float]:
+        if not self.config.gemini_api_key:
+            raise RuntimeError("Missing GEMINI_API_KEY")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        resp = self.session.post(
+            url,
+            params={"key": self.config.gemini_api_key},
+            json={
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"parts": [{"text": user_prompt}]}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900},
+            },
+            timeout=45.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        cand = (data.get("candidates") or [{}])[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        text = "\n".join(p.get("text", "") for p in parts)
+        meta = data.get("usageMetadata") or {}
+        in_tok = int(meta.get("promptTokenCount") or len(user_prompt) // 4)
+        out_tok = int(meta.get("candidatesTokenCount") or len(text) // 4)
+        return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
+
+
+class StatisticalFallbackModel:
+    """Zero-API-cost statistical + prediction-market calibration model.
+
+    Produces calibrated forecasts across binary, numeric/discrete/date, and multiple-choice
+    questions using live market priors, base rates, news momentum cues, and domain anchors.
+    """
+
+    POSITIVE_NEWS_CUES = (
+        "confirmed", "approved", "passes", "passed", "launches", "launched", "announces",
+        "announced", "record", "surge", "rises", "wins", "signed", "agrees", "deal",
+    )
+    NEGATIVE_NEWS_CUES = (
+        "delays", "delayed", "halts", "halted", "cancels", "cancelled", "rejects",
+        "rejected", "unlikely", "fails", "failed", "drops", "slump", "postpones",
+    )
+
+    def forecast_binary(
+        self,
+        question: MetaculusQuestion,
+        evidence: EvidenceBundle,
+    ) -> List[ComponentEstimate]:
+        """Generate structured component estimates (base rate + market consensus + news signal)."""
+        components: List[ComponentEstimate] = []
+
+        # 1. Structural base-rate component
+        base_p = evidence.base_rate.prior_probability if evidence.base_rate else 0.42
+        base_w = evidence.base_rate.confidence if evidence.base_rate else 0.25
+        components.append(
+            ComponentEstimate(
+                provider="statistical",
+                model="domain_base_rate",
+                weight=base_w,
+                binary_prob=base_p,
+                reasoning=evidence.base_rate.rationale if evidence.base_rate else "General prior",
+            )
+        )
+
+        # 2. Live prediction-market calibration prior (highest weight when high similarity & volume)
+        mkt_p = evidence.market_consensus()
+        if mkt_p is not None and evidence.market_signals:
+            top_sim = evidence.market_signals[0].similarity
+            top_vol = max(s.volume_usd for s in evidence.market_signals)
+            mkt_w = min(2.2, 0.55 + 1.15 * top_sim + 0.08 * math.log1p(max(0.0, top_vol)))
+            components.append(
+                ComponentEstimate(
+                    provider="prediction_markets",
+                    model="market_consensus_prior",
+                    weight=round(mkt_w, 3),
+                    binary_prob=mkt_p,
+                    reasoning=(
+                        f"Weighted odds from {len(evidence.market_signals)} matched market(s); "
+                        f"top match [{evidence.market_signals[0].source}] sim={top_sim:.2f}, "
+                        f"p={evidence.market_signals[0].probability:.1%}."
+                    ),
+                )
+            )
+
+        # 3. News headline sentiment / directional nudge (small, bounded log-odds shift)
+        news_items = [c for c in evidence.context_snippets if c.source == "google_news_rss"]
+        if news_items:
+            pos_hits = 0
+            neg_hits = 0
+            for item in news_items:
+                low = item.title.lower()
+                pos_hits += sum(1 for w in self.POSITIVE_NEWS_CUES if w in low)
+                neg_hits += sum(1 for w in self.NEGATIVE_NEWS_CUES if w in low)
+            net = pos_hits - neg_hits
+            if net != 0:
+                anchor = mkt_p if mkt_p is not None else base_p
+                shift = max(-0.07, min(0.07, 0.025 * net))
+                news_p = clamp_probability(anchor + shift, 0.05, 0.95)
+                components.append(
+                    ComponentEstimate(
+                        provider="news_signal",
+                        model="rss_headline_momentum",
+                        weight=0.22,
+                        binary_prob=news_p,
+                        reasoning=f"Google News RSS directional cues (+{pos_hits}/-{neg_hits}) across {len(news_items)} recent headlines.",
+                    )
+                )
+
+        return components
+
+    def _extract_numeric_anchors(
+        self,
+        question: MetaculusQuestion,
+        evidence: EvidenceBundle,
+    ) -> List[float]:
+        """Extract in-range numeric historical values mentioned in description/criteria/news."""
+        xaxis = compute_cdf_xaxis(question.scaling)
+        rmin, rmax = float(xaxis[0]), float(xaxis[-1])
+        span = max(1e-9, rmax - rmin)
+        lo_guard = rmin - 0.15 * span
+        hi_guard = rmax + 0.15 * span
+
+        corpus = " ".join(
+            [question.description, question.resolution_criteria]
+            + [c.title + " " + c.snippet for c in evidence.context_snippets[:4]]
+        )
+        # Exclude 4-digit calendar years (1900-2099) unless range actually covers years
+        exclude_years = not (1950 <= rmin <= 2050 and 1950 <= rmax <= 2100)
+        anchors: List[float] = []
+        for raw in re.findall(r"(?<![A-Za-z0-9])-?\d{1,3}(?:,\d{3})*(?:\.\d+)?(?![A-Za-z])", corpus):
+            try:
+                val = float(raw.replace(",", ""))
+            except ValueError:
+                continue
+            if exclude_years and 1990 <= val <= 2035 and abs(val - round(val)) < 1e-9:
+                continue
+            if lo_guard <= val <= hi_guard:
+                anchors.append(val)
+        return anchors
+
+    def forecast_numeric(
+        self,
+        question: MetaculusQuestion,
+        evidence: EvidenceBundle,
+    ) -> ComponentEstimate:
+        """Build calibrated quantile estimates for numeric, discrete, and date questions."""
+        xaxis = compute_cdf_xaxis(question.scaling)
+        rmin, rmax = float(xaxis[0]), float(xaxis[-1])
+        span = max(1e-9, rmax - rmin)
+
+        anchors = self._extract_numeric_anchors(question, evidence)
+        if len(anchors) >= 2:
+            # Shrink extracted historical anchors gently toward domain midpoint for robustness
+            anchor_med = float(np.median(anchors))
+            mid = float(xaxis[len(xaxis) // 2])
+            med = 0.65 * anchor_med + 0.35 * mid
+            iqr = float(np.percentile(anchors, 75) - np.percentile(anchors, 25))
+            sigma = max(0.14 * span, min(0.32 * span, 0.74 * iqr if iqr > 0 else 0.22 * span))
+            reason = f"Anchored on {len(anchors)} in-range reference values (median={anchor_med:.4g}) blended with scale center ({mid:.4g})."
+        elif len(anchors) == 1:
+            mid = float(xaxis[len(xaxis) // 2])
+            med = 0.55 * anchors[0] + 0.45 * mid
+            sigma = 0.22 * span
+            reason = f"Anchored on reference value {anchors[0]:.4g} blended with domain midpoint {mid:.4g}."
+        else:
+            # Domain-center normal prior (respecting log-scale midpoint if zero_point is set!)
+            med = float(xaxis[len(xaxis) // 2])
+            sigma = 0.24 * span
+            reason = f"Uninformative domain-centered prior on [{rmin:.4g}, {rmax:.4g}] (median={med:.4g})."
+
+        quantiles = {
+            0.10: med + norm.ppf(0.10) * sigma,
+            0.25: med + norm.ppf(0.25) * sigma,
+            0.50: med,
+            0.75: med + norm.ppf(0.75) * sigma,
+            0.90: med + norm.ppf(0.90) * sigma,
+        }
+        return ComponentEstimate(
+            provider="statistical",
+            model="anchored_parametric_cdf",
+            weight=1.0,
+            numeric_quantiles=quantiles,
+            reasoning=reason,
+        )
+
+    def forecast_multiple_choice(
+        self,
+        question: MetaculusQuestion,
+        evidence: EvidenceBundle,
+    ) -> ComponentEstimate:
+        """Build calibrated multiple-choice probabilities using ordered-bucket or entity matching."""
+        opts = question.options
+        k = len(opts)
+        if k == 0:
+            return ComponentEstimate(provider="statistical", model="mc_fallback", weight=1.0, mc_probs={})
+
+        # Detect if options represent ordered numeric buckets (e.g., "0", "1", "2", ">=3" or snowfall ranges)
+        bucket_nums = sum(1 for o in opts if re.search(r"\d", o))
+        corpus = " ".join([question.description] + [c.title for c in evidence.context_snippets]).lower()
+
+        raw_scores: Dict[str, float] = {}
+        if bucket_nums >= max(2, k // 2):
+            # Ordered numeric buckets: mildly bell-shaped prior centered slightly left-of-middle (count/weather skew)
+            center = (k - 1) * 0.42
+            spread = max(1.0, k * 0.30)
+            for idx, opt in enumerate(opts):
+                raw_scores[opt] = math.exp(-0.5 * ((idx - center) / spread) ** 2)
+            reason = f"Ordered numeric-bucket unimodal prior across {k} categories."
+        else:
+            # Named categories: score by mention frequency in news/context + uniform smoothing
+            for opt in opts:
+                key_tokens = [t for t in re.findall(r"[a-z0-9]{3,}", opt.lower()) if t not in ("the", "and", "other", "none")]
+                mentions = sum(corpus.count(tok) for tok in key_tokens)
+                raw_scores[opt] = 1.0 + 0.45 * math.log1p(mentions)
+            reason = f"Entity-mention + uniform Dirichlet prior across {k} named options."
+
+        probs = normalize_multiple_choice(raw_scores, opts)
+        return ComponentEstimate(
+            provider="statistical",
+            model="mc_contextual_prior",
+            weight=1.0,
+            mc_probs=probs,
+            reasoning=reason,
+        )
+
+
+class EnsembleForecaster:
+    """Orchestrates multi-model LLM + market/statistical calibration with strict budget guardrails."""
+
+    SYSTEM_PROMPT = (
+        "You are a superforecaster competing in the Metaculus FutureEval AI Forecasting Benchmark. "
+        "Reason from outside-view base rates first, then update carefully on live prediction markets and "
+        "recent evidence. Avoid overconfidence, respect resolution criteria and fine print strictly, and "
+        "output ONLY valid JSON matching the requested schema."
+    )
+
+    def __init__(self, config: Optional[BotConfig] = None) -> None:
+        self.config = config or BotConfig()
+        self.llm_router = LLMProviderRouter(self.config)
+        self.fallback = StatisticalFallbackModel()
+        self.run_spend_usd: float = 0.0
+
+    def _can_spend(self, estimated_next_usd: float = 0.03) -> bool:
+        return (self.run_spend_usd + estimated_next_usd) <= self.config.max_usd_per_run
+
+    def _build_llm_prompt(self, question: MetaculusQuestion, evidence: EvidenceBundle) -> str:
+        header = (
+            f"Question Title: {question.title}\n"
+            f"Type: {question.question_type}\n"
+            f"Close Time: {question.scheduled_close_time}\n"
+            f"Resolve Time: {question.scheduled_resolve_time}\n"
+            f"Description:\n{question.description[:1400]}\n\n"
+            f"Resolution Criteria:\n{question.resolution_criteria[:1400]}\n\n"
+            f"Fine Print:\n{question.fine_print[:800]}\n\n"
+            f"Live Evidence Bundle:\n{evidence.to_prompt_context()}\n\n"
+        )
+        if question.question_type == "binary":
+            return header + (
+                'Respond ONLY as JSON: {"probability": <float in 0.01..0.99>, '
+                '"reasoning": "<concise 3-5 sentence outside-view + inside-view analysis>"}'
+            )
+        if question.question_type in ("numeric", "discrete", "date"):
+            s = question.scaling
+            return header + (
+                f"Numeric Range: [{s.range_min}, {s.range_max}] (unit: {question.unit or 'N/A'}, "
+                f"open_lower={s.open_lower_bound}, open_upper={s.open_upper_bound}).\n"
+                'Respond ONLY as JSON: {"quantiles": {"0.1": <num>, "0.25": <num>, "0.5": <num>, '
+                '"0.75": <num>, "0.9": <num>}, "reasoning": "<concise rationale>"}'
+            )
+        return header + (
+            f"Options (MUST use exact keys): {json.dumps(question.options)}\n"
+            'Respond ONLY as JSON: {"probabilities": {<option>: <float>, ...}, '
+            '"reasoning": "<concise rationale>"}'
+        )
+
+    def _query_llms(
+        self,
+        question: MetaculusQuestion,
+        evidence: EvidenceBundle,
+        force_statistical: bool = False,
+    ) -> List[ComponentEstimate]:
+        if force_statistical:
+            return []
+        specs = self.config.configured_llm_specs()
+        if not specs:
+            return []
+
+        prompt = self._build_llm_prompt(question, evidence)
+        estimates: List[ComponentEstimate] = []
+        for provider, model in specs:
+            if not self._can_spend():
+                logger.warning(
+                    "Cost guardrail reached ($%.4f / $%.2f); skipping remaining LLM calls.",
+                    self.run_spend_usd,
+                    self.config.max_usd_per_run,
+                )
+                break
+            try:
+                text, in_tok, out_tok, cost = self.llm_router.call_json(
+                    provider=provider,
+                    model=model,
+                    system_prompt=self.SYSTEM_PROMPT,
+                    user_prompt=prompt,
+                )
+                self.run_spend_usd += cost
+                parsed = extract_json_object(text)
+                if not parsed:
+                    logger.warning("LLM %s:%s returned non-JSON response; skipping.", provider, model)
+                    continue
+
+                reasoning = str(parsed.get("reasoning") or "").strip()
+                if question.question_type == "binary" and "probability" in parsed:
+                    p = clamp_probability(float(parsed["probability"]), 0.01, 0.99)
+                    estimates.append(
+                        ComponentEstimate(
+                            provider=provider,
+                            model=model,
+                            weight=1.25,
+                            binary_prob=p,
+                            reasoning=reasoning,
+                            cost_usd=cost,
+                            input_tokens=in_tok,
+                            output_tokens=out_tok,
+                        )
+                    )
+                elif question.question_type in ("numeric", "discrete", "date") and isinstance(parsed.get("quantiles"), dict):
+                    qmap = {float(k): float(v) for k, v in parsed["quantiles"].items()}
+                    estimates.append(
+                        ComponentEstimate(
+                            provider=provider,
+                            model=model,
+                            weight=1.25,
+                            numeric_quantiles=qmap,
+                            reasoning=reasoning,
+                            cost_usd=cost,
+                            input_tokens=in_tok,
+                            output_tokens=out_tok,
+                        )
+                    )
+                elif question.question_type == "multiple_choice" and isinstance(parsed.get("probabilities"), dict):
+                    mc_map = {str(k): float(v) for k, v in parsed["probabilities"].items()}
+                    estimates.append(
+                        ComponentEstimate(
+                            provider=provider,
+                            model=model,
+                            weight=1.25,
+                            mc_probs=mc_map,
+                            reasoning=reasoning,
+                            cost_usd=cost,
+                            input_tokens=in_tok,
+                            output_tokens=out_tok,
+                        )
+                    )
+            except Exception as exc:
+                logger.warning("LLM call failed for %s:%s (%s); continuing.", provider, model, exc)
+        return estimates
+
+    def forecast(
+        self,
+        question: MetaculusQuestion,
+        evidence: EvidenceBundle,
+        force_statistical: bool = False,
+    ) -> ForecastOutput:
+        """Produce a fully calibrated, schema-validated ForecastOutput."""
+        llm_components = self._query_llms(question, evidence, force_statistical=force_statistical)
+        mode = "llm_ensemble" if llm_components else "statistical_fallback"
+
+        if question.question_type == "binary":
+            stat_components = self.fallback.forecast_binary(question, evidence)
+            all_components = llm_components + stat_components
+            probs = [c.binary_prob for c in all_components if c.binary_prob is not None]
+            weights = [c.weight for c in all_components if c.binary_prob is not None]
+            final_p = log_odds_pool(
+                probs=probs,
+                weights=weights,
+                alpha=self.config.extremize_alpha,
+                min_p=self.config.min_binary_prob,
+                max_p=self.config.max_binary_prob,
+            )
+            payload = MetaculusClient.build_forecast_payload(question, binary_prob=final_p)
+            md = self._format_reasoning_markdown(question, evidence, all_components, mode, binary_prob=final_p)
+            return ForecastOutput(
+                post_id=question.post_id,
+                question_id=question.question_id,
+                question_type=question.question_type,
+                title=question.title,
+                api_payload=payload,
+                reasoning_markdown=md,
+                binary_probability=final_p,
+                components=all_components,
+                total_cost_usd=sum(c.cost_usd for c in all_components),
+                mode=mode,
+            )
+
+        if question.question_type in ("numeric", "discrete", "date"):
+            stat_comp = self.fallback.forecast_numeric(question, evidence)
+            all_components = llm_components + [stat_comp]
+            # Build each component CDF and aggregate via weighted linear mixture (preserves multi-modality), then standardize!
+            cdfs: List[np.ndarray] = []
+            weights: List[float] = []
+            for comp in all_components:
+                if comp.numeric_quantiles:
+                    c = build_cdf_from_quantiles(comp.numeric_quantiles, question.scaling)
+                    cdfs.append(np.array(c, dtype=float))
+                    weights.append(comp.weight)
+            w_arr = np.array(weights, dtype=float)
+            w_arr = w_arr / w_arr.sum()
+            blended_raw = np.sum([wi * ci for wi, ci in zip(w_arr, cdfs)], axis=0)
+            final_cdf = standardize_metaculus_cdf(
+                blended_raw.tolist(),
+                open_lower_bound=question.scaling.open_lower_bound,
+                open_upper_bound=question.scaling.open_upper_bound,
+            )
+            payload = MetaculusClient.build_forecast_payload(question, continuous_cdf=final_cdf)
+            md = self._format_reasoning_markdown(question, evidence, all_components, mode, cdf=final_cdf)
+            return ForecastOutput(
+                post_id=question.post_id,
+                question_id=question.question_id,
+                question_type=question.question_type,
+                title=question.title,
+                api_payload=payload,
+                reasoning_markdown=md,
+                continuous_cdf=final_cdf,
+                components=all_components,
+                total_cost_usd=sum(c.cost_usd for c in all_components),
+                mode=mode,
+            )
+
+        if question.question_type == "multiple_choice":
+            stat_comp = self.fallback.forecast_multiple_choice(question, evidence)
+            all_components = llm_components + [stat_comp]
+            dists = [c.mc_probs for c in all_components if c.mc_probs]
+            weights = [c.weight for c in all_components if c.mc_probs]
+            final_mc = pool_multiple_choice(
+                distributions=dists,
+                options=question.options,
+                weights=weights,
+                alpha=min(1.15, self.config.extremize_alpha),
+                dirichlet_alpha=self.config.dirichlet_smoothing,
+            )
+            payload = MetaculusClient.build_forecast_payload(question, mc_probs=final_mc)
+            md = self._format_reasoning_markdown(question, evidence, all_components, mode, mc_probs=final_mc)
+            return ForecastOutput(
+                post_id=question.post_id,
+                question_id=question.question_id,
+                question_type=question.question_type,
+                title=question.title,
+                api_payload=payload,
+                reasoning_markdown=md,
+                mc_probabilities=final_mc,
+                components=all_components,
+                total_cost_usd=sum(c.cost_usd for c in all_components),
+                mode=mode,
+            )
+
+        raise ValueError(f"Unsupported question type: {question.question_type}")
+
+    @staticmethod
+    def _format_reasoning_markdown(
+        question: MetaculusQuestion,
+        evidence: EvidenceBundle,
+        components: Sequence[ComponentEstimate],
+        mode: str,
+        binary_prob: Optional[float] = None,
+        cdf: Optional[List[float]] = None,
+        mc_probs: Optional[Dict[str, float]] = None,
+    ) -> str:
+        """Render clean structured Markdown comment required by FutureEval prize rules."""
+        lines = [
+            f"### Automated Forecast Rationale (`{mode}`)",
+            f"- **Question ID:** `{question.question_id}` | **Type:** `{question.question_type}`",
+        ]
+        if binary_prob is not None:
+            lines.append(f"- **Final Calibrated Probability (Yes):** **{binary_prob:.2%}** (log-odds pooled + extremized, clamped `[1%, 99%]`)")
+        elif cdf is not None:
+            xaxis = compute_cdf_xaxis(question.scaling)
+            q10 = float(np.interp(0.10, cdf, xaxis))
+            q50 = float(np.interp(0.50, cdf, xaxis))
+            q90 = float(np.interp(0.90, cdf, xaxis))
+            lines.append(
+                f"- **Final Calibrated CDF ({len(cdf)} points):** P10=`{q10:.4g}`, Median=`{q50:.4g}`, P90=`{q90:.4g}` "
+                f"(lower tail=`{cdf[0]:.3%}`, upper tail=`{(1.0 - cdf[-1]):.3%}`)"
+            )
+        elif mc_probs is not None:
+            top_items = sorted(mc_probs.items(), key=lambda kv: kv[1], reverse=True)
+            summary = ", ".join(f"{k}: {v:.1%}" for k, v in top_items[:5])
+            lines.append(f"- **Final Simplex Distribution:** {summary}")
+
+        lines.append("\n#### Component Estimates")
+        for c in components:
+            val_str = f"{c.binary_prob:.1%}" if c.binary_prob is not None else "distribution"
+            lines.append(f"- **{c.provider}/{c.model}** (w={c.weight:.2f}, est={val_str}): {c.reasoning}")
+
+        if evidence.market_signals:
+            lines.append("\n#### Prediction Market Priors")
+            for m in evidence.market_signals[:3]:
+                lines.append(f"- [{m.source.upper()}] {m.probability:.1%} (sim={m.similarity:.2f}, vol={m.volume_usd:.0f}): {m.question}")
+
+        if evidence.context_snippets:
+            lines.append("\n#### Recent Context Sources")
+            for s in evidence.context_snippets[:4]:
+                lines.append(f"- [{s.source}] {s.title} ({s.published_at})")
+
+        return "\n".join(lines)
+
+    def append_ledger(self, forecast: ForecastOutput, path: Optional[Path] = None) -> Path:
+        """Append structured JSONL audit record for every forecast execution."""
+        target = path or self.config.ledger_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(forecast.to_ledger_record(), ensure_ascii=False) + "\n")
+        return target

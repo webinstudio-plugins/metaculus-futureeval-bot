@@ -1,0 +1,101 @@
+name: Metaculus FutureEval & MiniBench Autopilot
+
+on:
+  schedule:
+    # Run every 6 hours automatically (00:15, 06:15, 12:15, 18:15 UTC)
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: dry-run or live"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - live
+      tournaments:
+        description: "Comma-separated tournament slugs (default: fall-futureeval-2026,minibench)"
+        required: false
+        default: "fall-futureeval-2026,minibench"
+      max_questions:
+        description: "Max questions per tournament per run"
+        required: false
+        default: "25"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metaculus-autopilot
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit test safety gate
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Execute Autonomous Forecasting Pipeline
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MAX_USD_PER_RUN: ${{ vars.MAX_USD_PER_RUN || '2.00' }}
+          EXTREMIZE_ALPHA: ${{ vars.EXTREMIZE_ALPHA || '1.18' }}
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          if [ -z "$MODE" ]; then
+            if [ -n "$METACULUS_TOKEN" ]; then
+              MODE="live"
+            else
+              MODE="dry-run"
+            fi
+          fi
+
+          TOURNAMENTS="${{ github.event.inputs.tournaments || 'fall-futureeval-2026,minibench' }}"
+          MAX_Q="${{ github.event.inputs.max_questions || '25' }}"
+
+          ARGS=""
+          IFS=',' read -ra SLUGS <<< "$TOURNAMENTS"
+          for slug in "${SLUGS[@]}"; do
+            trimmed=$(echo "$slug" | xargs)
+            if [ -n "$trimmed" ]; then
+              ARGS="$ARGS --tournament $trimmed"
+            fi
+          done
+
+          if [ "$MODE" = "live" ]; then
+            python -m bot.run_tournament $ARGS --live --max-questions "$MAX_Q"
+          else
+            python -m bot.run_tournament $ARGS --dry-run --max-questions "$MAX_Q"
+          fi
+
+      - name: Upload Forecast Audit Ledger Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forecast-ledger-${{ github.run_number }}
+          path: data/forecast_ledger.jsonl
+          if-no-files-found: ignore
+          retention-days: 30

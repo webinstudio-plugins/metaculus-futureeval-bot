@@ -242,6 +242,19 @@ class StatisticalFallbackModel:
             )
         )
 
+        # 1b. Live quantitative financial/macro/crypto/FX threshold or barrier probability ($0)
+        qsig = evidence.quant_signal
+        if qsig is not None and qsig.binary_prob is not None:
+            prior_components.append(
+                ComponentEstimate(
+                    provider="quant_market_data",
+                    model=qsig.model_name,
+                    weight=qsig.weight,
+                    binary_prob=clamp_probability(qsig.binary_prob, 0.03, 0.97),
+                    reasoning=qsig.reasoning,
+                )
+            )
+
         # 2. High-precision liquidity-weighted log-odds consensus across external prediction markets
         consensus: MarketConsensusResult = compute_market_consensus(
             evidence.market_signals,
@@ -306,91 +319,190 @@ class StatisticalFallbackModel:
             c.weight = round(c.weight / prior_sum, 4)
         return prior_components
 
+    _DATE_STRIP_RE = re.compile(
+        r"\b(?:"
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|"
+        r"\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?(?:,?\s+\d{4})?|"
+        r"20\d{2}-\d{2}-\d{2}|"
+        r"q[1-4]\s*(?:fy)?20\d{2}|fy\s*20\d{2}|"
+        r"\d+(?:\.\d+)?\s*[-]?\s*(?:days?|weeks?|months?|years?|hours?|minutes?|man|member|year-old|round|st|nd|rd|th)|"
+        r"(?:top|first|last|next)\s+\d+"
+        r")\b",
+        flags=re.IGNORECASE,
+    )
+    _CURRENT_CUE_RE = re.compile(
+        r"\b(?:currently|as\s+of|latest|most\s+recent|recent(?:ly)?|stands?\s+at|stood\s+at|"
+        r"trading\s+at|closed\s+at|was|reported|recorded|today|average[sd]?)\b",
+        flags=re.IGNORECASE,
+    )
+
     def _extract_numeric_anchors(
         self,
         question: MetaculusQuestion,
         evidence: EvidenceBundle,
-    ) -> List[float]:
-        """Extract in-range numeric historical values mentioned in description/criteria/news."""
+    ) -> List[Tuple[float, float]]:
+        """Extract weighted `(value, weight)` in-range numeric reference anchors, stripping dates & durations."""
         xaxis = compute_cdf_xaxis(question.scaling)
         rmin, rmax = float(xaxis[0]), float(xaxis[-1])
         span = max(1e-9, rmax - rmin)
-        lo_guard = rmin - 0.15 * span
-        hi_guard = rmax + 0.15 * span
+        lo_guard = rmin - 0.10 * span
+        hi_guard = rmax + 0.10 * span
 
-        corpus = " ".join(
+        corpus = " . ".join(
             [question.description, question.resolution_criteria]
             + [c.title + " " + c.snippet for c in evidence.context_snippets[:4]]
         )
-        # Exclude 4-digit calendar years (1900-2099) unless range actually covers years
+        # Strip calendar dates, fiscal quarters, durations, and ordinals before scanning numbers
+        cleaned = self._DATE_STRIP_RE.sub(" ", corpus)
+
+        # Exclude 4-digit calendar years (1990-2035) unless range actually covers years
         exclude_years = not (1950 <= rmin <= 2050 and 1950 <= rmax <= 2100)
-        anchors: List[float] = []
-        for raw in re.findall(r"(?<![A-Za-z0-9])-?\d{1,3}(?:,\d{3})*(?:\.\d+)?(?![A-Za-z])", corpus):
+        unit_sym = (question.unit or "").strip().lower()
+        anchors: List[Tuple[float, float]] = []
+
+        for m in re.finditer(r"(?<![A-Za-z0-9])(-?\d{1,3}(?:,\d{3})*(?:\.\d+)?)(?:\s*(%|percent))?(?![A-Za-z0-9])", cleaned):
+            raw = m.group(1)
+            has_pct = bool(m.group(2))
             try:
                 val = float(raw.replace(",", ""))
             except ValueError:
                 continue
             if exclude_years and 1990 <= val <= 2035 and abs(val - round(val)) < 1e-9:
                 continue
-            if lo_guard <= val <= hi_guard:
-                anchors.append(val)
+            if not (lo_guard <= val <= hi_guard):
+                continue
+
+            # Contextual relevance weight: boost numbers near current-value phrasing or matching unit
+            w = 1.0
+            ctx_window = cleaned[max(0, m.start() - 55) : min(len(cleaned), m.end() + 25)]
+            if self._CURRENT_CUE_RE.search(ctx_window):
+                w *= 2.5
+            if unit_sym in ("%", "percent") and has_pct:
+                w *= 1.8
+            elif "." in raw:
+                # Non-integer decimals are far more likely to be real measurements than stray list numbers
+                w *= 1.4
+            anchors.append((val, w))
         return anchors
+
+    @staticmethod
+    def _weighted_median(pairs: Sequence[Tuple[float, float]]) -> float:
+        ordered = sorted(pairs, key=lambda kv: kv[0])
+        total_w = sum(w for _, w in ordered) or 1.0
+        acc = 0.0
+        for val, w in ordered:
+            acc += w
+            if acc >= 0.5 * total_w:
+                return val
+        return ordered[-1][0]
 
     def forecast_numeric(
         self,
         question: MetaculusQuestion,
         evidence: EvidenceBundle,
-    ) -> ComponentEstimate:
-        """Build calibrated quantile estimates for numeric, discrete, and date questions."""
+    ) -> List[ComponentEstimate]:
+        """Build calibrated quantile component(s) for numeric, discrete, and date questions."""
         xaxis = compute_cdf_xaxis(question.scaling)
         rmin, rmax = float(xaxis[0]), float(xaxis[-1])
         span = max(1e-9, rmax - rmin)
+        u_grid = np.linspace(0.0, 1.0, len(xaxis))
+        is_log_scaled = question.scaling.zero_point is not None
 
         anchors = self._extract_numeric_anchors(question, evidence)
-        if len(anchors) >= 2:
-            # Shrink extracted historical anchors gently toward domain midpoint for robustness
-            anchor_med = float(np.median(anchors))
+        if is_log_scaled:
+            # Operate in transformed CDF coordinate space u in [0, 1] so log-scaled ranges never dump mass out-of-bounds
+            if anchors:
+                anchor_med = self._weighted_median(anchors)
+                u_anchor = float(np.interp(anchor_med, xaxis, u_grid))
+                u_med = 0.60 * u_anchor + 0.40 * 0.50
+                u_sigma = 0.20
+                reason = (
+                    f"Log-scaled CDF anchored on {len(anchors)} reference value(s) "
+                    f"(w_med={anchor_med:.4g}, u={u_med:.2f})."
+                )
+            else:
+                u_med = 0.50
+                u_sigma = 0.22
+                reason = f"Log-scaled domain-centered prior on [{rmin:.4g}, {rmax:.4g}] (zero_point={question.scaling.zero_point})."
+            quantiles = {
+                q: float(np.interp(max(0.01, min(0.99, u_med + norm.ppf(q) * u_sigma)), u_grid, xaxis))
+                for q in (0.10, 0.25, 0.50, 0.75, 0.90)
+            }
+        elif len(anchors) >= 2:
+            vals = [v for v, _ in anchors]
+            anchor_med = self._weighted_median(anchors)
             mid = float(xaxis[len(xaxis) // 2])
-            med = 0.65 * anchor_med + 0.35 * mid
-            iqr = float(np.percentile(anchors, 75) - np.percentile(anchors, 25))
-            sigma = max(0.14 * span, min(0.32 * span, 0.74 * iqr if iqr > 0 else 0.22 * span))
-            reason = f"Anchored on {len(anchors)} in-range reference values (median={anchor_med:.4g}) blended with scale center ({mid:.4g})."
+            med = 0.68 * anchor_med + 0.32 * mid
+            iqr = float(np.percentile(vals, 75) - np.percentile(vals, 25))
+            sigma = max(0.13 * span, min(0.32 * span, 0.74 * iqr if iqr > 0 else 0.21 * span))
+            reason = (
+                f"Anchored on {len(anchors)} contextual reference values "
+                f"(w_median={anchor_med:.4g}) blended with scale center ({mid:.4g})."
+            )
+            quantiles = {
+                0.10: med + norm.ppf(0.10) * sigma,
+                0.25: med + norm.ppf(0.25) * sigma,
+                0.50: med,
+                0.75: med + norm.ppf(0.75) * sigma,
+                0.90: med + norm.ppf(0.90) * sigma,
+            }
         elif len(anchors) == 1:
             mid = float(xaxis[len(xaxis) // 2])
-            med = 0.55 * anchors[0] + 0.45 * mid
-            sigma = 0.22 * span
-            reason = f"Anchored on reference value {anchors[0]:.4g} blended with domain midpoint {mid:.4g}."
+            med = 0.58 * anchors[0][0] + 0.42 * mid
+            sigma = 0.21 * span
+            reason = f"Anchored on reference value {anchors[0][0]:.4g} blended with domain midpoint {mid:.4g}."
+            quantiles = {
+                0.10: med + norm.ppf(0.10) * sigma,
+                0.25: med + norm.ppf(0.25) * sigma,
+                0.50: med,
+                0.75: med + norm.ppf(0.75) * sigma,
+                0.90: med + norm.ppf(0.90) * sigma,
+            }
         else:
-            # Domain-center normal prior (respecting log-scale midpoint if zero_point is set!)
             med = float(xaxis[len(xaxis) // 2])
             sigma = 0.24 * span
             reason = f"Uninformative domain-centered prior on [{rmin:.4g}, {rmax:.4g}] (median={med:.4g})."
+            quantiles = {
+                0.10: med + norm.ppf(0.10) * sigma,
+                0.25: med + norm.ppf(0.25) * sigma,
+                0.50: med,
+                0.75: med + norm.ppf(0.75) * sigma,
+                0.90: med + norm.ppf(0.90) * sigma,
+            }
 
-        quantiles = {
-            0.10: med + norm.ppf(0.10) * sigma,
-            0.25: med + norm.ppf(0.25) * sigma,
-            0.50: med,
-            0.75: med + norm.ppf(0.75) * sigma,
-            0.90: med + norm.ppf(0.90) * sigma,
-        }
-        return ComponentEstimate(
+        fallback_comp = ComponentEstimate(
             provider="statistical",
             model="anchored_parametric_cdf",
-            weight=1.0,
+            weight=0.22 if (evidence.quant_signal and evidence.quant_signal.numeric_quantiles) else 1.0,
             numeric_quantiles=quantiles,
             reasoning=reason,
         )
+
+        # If live quantitative financial/macro/crypto/FX data produced calibrated quantiles, prioritize it!
+        qsig = evidence.quant_signal
+        if qsig is not None and qsig.numeric_quantiles:
+            quant_comp = ComponentEstimate(
+                provider="quant_market_data",
+                model=qsig.model_name,
+                weight=qsig.weight,
+                numeric_quantiles=qsig.numeric_quantiles,
+                reasoning=qsig.reasoning,
+            )
+            return [quant_comp, fallback_comp]
+        return [fallback_comp]
 
     def forecast_multiple_choice(
         self,
         question: MetaculusQuestion,
         evidence: EvidenceBundle,
-    ) -> ComponentEstimate:
-        """Build calibrated multiple-choice probabilities using ordered-bucket or entity matching."""
+    ) -> List[ComponentEstimate]:
+        """Build calibrated multiple-choice probabilities using external markets + contextual prior."""
         opts = question.options
         k = len(opts)
         if k == 0:
-            return ComponentEstimate(provider="statistical", model="mc_fallback", weight=1.0, mc_probs={})
+            return [ComponentEstimate(provider="statistical", model="mc_fallback", weight=1.0, mc_probs={})]
 
         # Detect if options represent ordered numeric buckets (e.g., "0", "1", "2", ">=3" or snowfall ranges)
         bucket_nums = sum(1 for o in opts if re.search(r"\d", o))
@@ -413,13 +525,25 @@ class StatisticalFallbackModel:
             reason = f"Entity-mention + uniform Dirichlet prior across {k} named options."
 
         probs = normalize_multiple_choice(raw_scores, opts)
-        return ComponentEstimate(
+        prior_comp = ComponentEstimate(
             provider="statistical",
             model="mc_contextual_prior",
-            weight=1.0,
+            weight=0.35 if evidence.mc_market_probs else 1.0,
             mc_probs=probs,
             reasoning=reason,
         )
+
+        if evidence.mc_market_probs:
+            mkt_probs = normalize_multiple_choice(evidence.mc_market_probs, opts, dirichlet_alpha=0.02)
+            mkt_comp = ComponentEstimate(
+                provider="prediction_markets",
+                model="external_mc_consensus",
+                weight=0.65,
+                mc_probs=mkt_probs,
+                reasoning=f"Matched external multi-outcome prediction market ({evidence.mc_market_source}).",
+            )
+            return [mkt_comp, prior_comp]
+        return [prior_comp]
 
 
 class EnsembleForecaster:
@@ -591,8 +715,8 @@ class EnsembleForecaster:
             )
 
         if question.question_type in ("numeric", "discrete", "date"):
-            stat_comp = self.fallback.forecast_numeric(question, evidence)
-            all_components = llm_components + [stat_comp]
+            stat_comps = self.fallback.forecast_numeric(question, evidence)
+            all_components = llm_components + stat_comps
             # Build each component CDF and aggregate via weighted linear mixture (preserves multi-modality), then standardize!
             cdfs: List[np.ndarray] = []
             weights: List[float] = []
@@ -625,8 +749,8 @@ class EnsembleForecaster:
             )
 
         if question.question_type == "multiple_choice":
-            stat_comp = self.fallback.forecast_multiple_choice(question, evidence)
-            all_components = llm_components + [stat_comp]
+            stat_comps = self.fallback.forecast_multiple_choice(question, evidence)
+            all_components = llm_components + stat_comps
             dists = [c.mc_probs for c in all_components if c.mc_probs]
             weights = [c.weight for c in all_components if c.mc_probs]
             final_mc = pool_multiple_choice(
@@ -715,6 +839,19 @@ class EnsembleForecaster:
                 "- *Compliance note: external independent prediction markets only (Polymarket/Manifold/Kalshi); "
                 "Metaculus community predictions are never scraped or copied.*"
             )
+
+        if evidence.quant_signal is not None:
+            qs = evidence.quant_signal
+            lines.append("\n#### Live Quantitative Market/Macro Data ($0 Public Feed)")
+            lines.append(
+                f"- **{qs.asset_name}** (`{qs.source}:{qs.symbol}`, spot=`{qs.spot:.4g}`, "
+                f"horizon=`{qs.horizon_days:.0f}d`, model=`{qs.model_name}`): {qs.reasoning}"
+            )
+
+        if evidence.mc_market_probs:
+            lines.append(f"\n#### External Multiple-Choice Market Odds (`{evidence.mc_market_source}`)")
+            for opt, p_val in sorted(evidence.mc_market_probs.items(), key=lambda kv: kv[1], reverse=True)[:6]:
+                lines.append(f"- `{opt}`: {p_val:.1%}")
 
         if evidence.context_snippets:
             lines.append("\n#### Recent Context Sources")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import tempfile
 import unittest
@@ -28,14 +29,16 @@ from bot.calibration import (
 )
 from bot.config import BotConfig
 from bot.evidence_engine import EvidenceEngine, compute_market_similarity, estimate_base_rate, extract_query_terms
+from bot.financial_signals import FinancialSignalClient, SeriesSnapshot
 from bot.forecaster import EnsembleForecaster, estimate_token_cost_usd, extract_json_object
 from bot.market_consensus import (
     ExternalMarketConsensusClient,
     blend_prior_with_market_consensus,
     compute_market_consensus,
     evaluate_market_match,
+    map_external_options_to_metaculus,
 )
-from bot.metaculus_client import MetaculusClient
+from bot.metaculus_client import MetaculusClient, MetaculusAPIError
 from bot.models import EvidenceBundle, MarketSignal, MetaculusQuestion, QuestionScaling
 
 
@@ -730,6 +733,331 @@ class TestExternalMarketConsensus(unittest.TestCase):
             )
             providers = [p for p, _ in cfg_multi.configured_llm_specs()]
             self.assertEqual(providers, ["openai", "anthropic", "gemini"])
+
+
+class TestPreFlightUpgrades(unittest.TestCase):
+    """Tests for MiniBench dynamic discovery, Kalshi v2 schema, strict CDF math, quant signals, and MC markets."""
+
+    def test_strict_cdf_compliance_across_extreme_discrete_bins(self) -> None:
+        for bins in (3, 5, 11, 16, 101, 200, 301):
+            for open_lo in (False, True):
+                for open_hi in (False, True):
+                    scaling = QuestionScaling(
+                        range_min=0.0,
+                        range_max=100.0,
+                        open_lower_bound=open_lo,
+                        open_upper_bound=open_hi,
+                        inbound_outcome_count=bins,
+                    )
+                    # Extreme spiky step CDF stresses both min-step and max-PMF bounds
+                    n = bins + 1
+                    raw = [0.0] * (n // 2) + [0.99] * (n - n // 2)
+                    cdf = standardize_metaculus_cdf(raw, open_lo, open_hi)
+                    ok, errs = validate_metaculus_cdf(cdf, scaling)
+                    self.assertTrue(ok, f"Failed bins={bins} open=({open_lo},{open_hi}): {errs}")
+                    diffs = np.diff(cdf)
+                    self.assertGreaterEqual(float(diffs.min()), (0.01 / bins) - 1e-9)
+                    self.assertLessEqual(float(diffs.max()), 0.20 * (200.0 / bins) + 1e-7)
+
+    def test_log_scaled_numeric_forecaster_does_not_dump_tail_mass(self) -> None:
+        forecaster = EnsembleForecaster(BotConfig())
+        q = MetaculusQuestion(
+            post_id=501,
+            question_id=5001,
+            title="How many AI compute units will be deployed?",
+            question_type="numeric",
+            status="open",
+            url="",
+            scaling=QuestionScaling(
+                range_min=10.0,
+                range_max=10000.0,
+                zero_point=0.0,
+                open_lower_bound=True,
+                open_upper_bound=True,
+                inbound_outcome_count=200,
+            ),
+        )
+        fc = forecaster.forecast(q, EvidenceBundle(question_id=5001, query_terms=[]), force_statistical=True)
+        self.assertIsNotNone(fc.continuous_cdf)
+        ok, errs = validate_metaculus_cdf(fc.continuous_cdf, q.scaling)
+        self.assertTrue(ok, errs)
+        # Properly centered in log space -> outer tail probabilities must stay modest (<10% each)
+        self.assertLess(fc.continuous_cdf[0], 0.10)
+        self.assertGreater(fc.continuous_cdf[-1], 0.90)
+
+    def test_dynamic_minibench_discovery_and_rollover_fallback(self) -> None:
+        client = MetaculusClient(BotConfig())
+        now = datetime(2026, 12, 14, 0, 15, tzinfo=timezone.utc)
+
+        # Case 1: Active minibench alias resolves directly to numeric id 33228
+        with patch.object(
+            client,
+            "fetch_tournament_meta",
+            return_value={
+                "id": 33228,
+                "slug": "minibench",
+                "name": "MiniBench",
+                "start_date": "2026-12-14T00:00:00Z",
+                "forecasting_end_date": "2026-12-16T23:11:45Z",
+                "prize_pool": "1000.00",
+            },
+        ):
+            res = client.resolve_tournament_target("minibench", now_utc=now)
+            self.assertEqual(res["id"], 33228)
+            self.assertEqual(res["query_key"], 33228)
+            self.assertEqual(res["resolved_via"], "direct_meta")
+
+        # Case 2: If `minibench` alias is expired, automatically probes dated `minibench-2026-12-14`
+        def fake_meta(slug_or_id):
+            if str(slug_or_id) == "minibench":
+                return {
+                    "id": 33204,
+                    "slug": "minibench-2026-11-30",
+                    "forecasting_end_date": "2026-12-02T13:08:08Z",
+                }
+            if str(slug_or_id) == "minibench-2026-12-14":
+                return {
+                    "id": 33228,
+                    "slug": "minibench-2026-12-14",
+                    "name": "MiniBench - 2026-12-14",
+                    "start_date": "2026-12-14T00:00:00Z",
+                    "forecasting_end_date": "2026-12-16T23:11:45Z",
+                }
+            raise MetaculusAPIError("404 Not Found")
+
+        with patch.object(client, "fetch_tournament_meta", side_effect=fake_meta):
+            res2 = client.resolve_tournament_target("minibench", now_utc=now)
+            self.assertEqual(res2["id"], 33228)
+            self.assertEqual(res2["resolved_via"], "dated_minibench_probe")
+
+    def test_lazy_hydration_skips_already_forecasted_posts(self) -> None:
+        client = MetaculusClient(BotConfig())
+        sample_posts = [
+            {
+                "id": 46014,
+                "slug": "ust-10y",
+                "title": "UST 10Y Yield",
+                "status": "open",
+                "question": {
+                    "id": 46241,
+                    "title": "UST 10Y Yield",
+                    "type": "numeric",
+                    "status": "open",
+                    "scheduled_close_time": "2099-01-01T00:00:00Z",
+                    "my_forecasts": {"latest": {"forecast_values": [0.0, 0.5, 1.0]}},
+                },
+            }
+        ]
+        with patch.object(client, "fetch_posts", return_value=sample_posts), patch.object(
+            client, "fetch_post_detail"
+        ) as mock_detail:
+            qs = client.fetch_open_questions(
+                tournament=33131,
+                hydrate_details=True,
+                skip_hydrate_if_forecasted=True,
+            )
+            self.assertEqual(len(qs), 1)
+            self.assertTrue(qs[0].already_forecasted)
+            mock_detail.assert_not_called()
+
+    def test_kalshi_v2_fp_dollars_parser_and_mc_matching(self) -> None:
+        engine = EvidenceEngine(BotConfig(kalshi_min_volume=500.0, market_min_similarity=0.50))
+        kalshi_events_payload = {
+            "events": [
+                {
+                    "event_ticker": "KXFED-27MAR",
+                    "title": "Will the Fed cut interest rates in March 2027?",
+                    "markets": [
+                        {
+                            "ticker": "KXFED-27MAR-YES",
+                            "title": "Will the Fed cut interest rates in March 2027?",
+                            "yes_sub_title": "Cut",
+                            "status": "active",
+                            "volume": None,
+                            "volume_fp": "85420.50",
+                            "open_interest_fp": "12500.00",
+                            "liquidity": None,
+                            "yes_bid_dollars": "0.6600",
+                            "yes_ask_dollars": "0.6800",
+                            "last_price_dollars": "0.6500",
+                            "close_time": "2027-03-19T18:00:00Z",
+                        }
+                    ],
+                },
+                {
+                    "event_ticker": "KXUNSG-26",
+                    "title": "Who will be the next UN Secretary-General?",
+                    "markets": [
+                        {
+                            "ticker": "KXUNSG-26-RG",
+                            "title": "Who will be the next UN Secretary-General?",
+                            "yes_sub_title": "Rafael Grossi",
+                            "status": "active",
+                            "volume_fp": "12000.00",
+                            "open_interest_fp": "3000.00",
+                            "yes_bid_dollars": "0.3800",
+                            "yes_ask_dollars": "0.4200",
+                            "close_time": "2026-12-31T00:00:00Z",
+                        },
+                        {
+                            "ticker": "KXUNSG-26-MM",
+                            "title": "Who will be the next UN Secretary-General?",
+                            "yes_sub_title": "Mia Mottley",
+                            "status": "active",
+                            "volume_fp": "9500.00",
+                            "open_interest_fp": "2500.00",
+                            "yes_bid_dollars": "0.2800",
+                            "yes_ask_dollars": "0.3200",
+                            "close_time": "2026-12-31T00:00:00Z",
+                        },
+                    ],
+                },
+            ],
+            "cursor": None,
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = kalshi_events_payload
+
+        with patch.object(engine.session, "get", return_value=mock_resp):
+            sigs, st = engine.search_kalshi("Will the Fed cut interest rates in March 2027?")
+            self.assertEqual(st, "ok")
+            self.assertEqual(len(sigs), 1)
+            # Midpoint of bid 0.66 and ask 0.68 = 0.67
+            self.assertAlmostEqual(sigs[0].probability, 0.67, places=4)
+            self.assertGreater(sigs[0].volume_usd, 85000.0)
+            self.assertGreater(sigs[0].liquidity, 12000.0)
+
+            mc_probs, mc_src = engine.search_kalshi_mc(
+                "Who will be the next UN Secretary-General?",
+                ["Rafael Grossi", "Mia Mottley", "Other"],
+            )
+            self.assertIsNotNone(mc_probs)
+            self.assertIn("kalshi_mc", mc_src)
+            self.assertGreater(mc_probs["Rafael Grossi"], mc_probs["Mia Mottley"])
+
+    def test_financial_quant_signals_binary_barrier_and_numeric_level(self) -> None:
+        fclient = FinancialSignalClient(BotConfig())
+        nasdaq_snap = SeriesSnapshot(
+            symbol="^IXIC",
+            source="yahoo_finance",
+            spot=23500.0,
+            closes=[23000.0 + i * 10.0 for i in range(51)],
+            daily_log_vol=0.014,
+            daily_abs_vol=320.0,
+            rolling_mean=23250.0,
+            as_of="2026-12-13",
+        )
+        oas_snap = SeriesSnapshot(
+            symbol="BAMLH0A0HYM2",
+            source="fred",
+            spot=3.76,  # FRED reports in %, question range in bps [200, 600]
+            closes=[3.5 + 0.01 * i for i in range(30)],
+            daily_log_vol=0.015,
+            daily_abs_vol=0.06,
+            rolling_mean=3.65,
+            as_of="2026-12-10",
+        )
+
+        # 1. Binary barrier question: NASDAQ close below 22,000 during December 2026
+        q_bin = MetaculusQuestion(
+            post_id=46828,
+            question_id=47100,
+            title="Will the NASDAQ close below 22,000 during December 2026?",
+            question_type="binary",
+            status="open",
+            url="",
+            scheduled_resolve_time="2026-12-31T21:00:00Z",
+        )
+        with patch.object(fclient, "fetch_asset", return_value=nasdaq_snap):
+            sig_bin = fclient.analyze(q_bin)
+        self.assertIsNotNone(sig_bin)
+        self.assertIsNotNone(sig_bin.binary_prob)
+        # Spot 23500 is ~6.4% above 22000; probability should be meaningful but well below 50%
+        self.assertTrue(0.05 <= sig_bin.binary_prob <= 0.48, sig_bin)
+
+        # 2. Numeric HY OAS in basis points (auto-converts FRED 3.76% -> 376 bps!)
+        q_oas = MetaculusQuestion(
+            post_id=46010,
+            question_id=47222,
+            title="What will be the ending value of the ICE BofA US High Yield Option-Adjusted Spread?",
+            question_type="numeric",
+            status="open",
+            url="",
+            unit="bps",
+            scaling=QuestionScaling(range_min=200.0, range_max=600.0, open_lower_bound=True, open_upper_bound=True),
+        )
+        with patch.object(fclient, "fetch_asset", return_value=oas_snap):
+            sig_oas = fclient.analyze(q_oas)
+        self.assertIsNotNone(sig_oas)
+        self.assertIsNotNone(sig_oas.numeric_quantiles)
+        self.assertTrue(350.0 <= sig_oas.numeric_quantiles[0.50] <= 390.0, sig_oas)
+
+        # 3. Disqualifier guard: BTC ETF net outflows must NOT trigger BTC spot price model
+        q_etf = MetaculusQuestion(
+            post_id=46888,
+            question_id=47150,
+            title="Will US spot bitcoin ETFs record more than $400 million in net outflows?",
+            question_type="binary",
+            status="open",
+            url="",
+        )
+        self.assertIsNone(fclient.analyze(q_etf))
+
+    def test_clean_numeric_anchor_extraction_strips_dates_and_durations(self) -> None:
+        forecaster = EnsembleForecaster(BotConfig())
+        q = MetaculusQuestion(
+            post_id=601,
+            question_id=6001,
+            title="What will be the Japanese 10Y Bond Yield on December 30, 2026?",
+            question_type="numeric",
+            status="open",
+            url="",
+            unit="%",
+            description=(
+                "Over the past 2 weeks (December 12, 2026), analysts noted 3 policy meetings. "
+                "As of December 11, 2026, the yield currently stands at 2.84%."
+            ),
+            scaling=QuestionScaling(range_min=2.0, range_max=3.5, open_lower_bound=True, open_upper_bound=True),
+        )
+        anchors = forecaster.fallback._extract_numeric_anchors(q, EvidenceBundle(question_id=6001, query_terms=[]))
+        # "2 weeks" and "December 12" stripped; 2.84% must dominate!
+        vals = [v for v, _ in anchors]
+        self.assertIn(2.84, vals)
+        self.assertNotIn(2.0, vals)
+        w_med = forecaster.fallback._weighted_median(anchors)
+        self.assertAlmostEqual(w_med, 2.84, places=2)
+
+    def test_mc_external_option_mapping_and_forecaster_pooling(self) -> None:
+        mapped = map_external_options_to_metaculus(
+            {"Rafael Grossi": 0.42, "Mia Mottley": 0.30, "Rebecca Grynspan": 0.15},
+            ["Rafael Grossi", "Mia Mottley", "Other"],
+        )
+        self.assertIsNotNone(mapped)
+        self.assertAlmostEqual(mapped["Rafael Grossi"], 0.42, places=3)
+        self.assertGreater(mapped["Other"], 0.10)
+
+        forecaster = EnsembleForecaster(BotConfig())
+        q_mc = MetaculusQuestion(
+            post_id=701,
+            question_id=7001,
+            title="Who will be the next UN Secretary-General?",
+            question_type="multiple_choice",
+            status="open",
+            url="",
+            options=["Rafael Grossi", "Mia Mottley", "Other"],
+        )
+        ev = EvidenceBundle(
+            question_id=7001,
+            query_terms=["UN", "Secretary-General"],
+            mc_market_probs=mapped,
+            mc_market_source="kalshi_mc(event=KXUNSG-26)",
+        )
+        fc = forecaster.forecast(q_mc, ev, force_statistical=True)
+        self.assertIsNotNone(fc.mc_probabilities)
+        self.assertAlmostEqual(sum(fc.mc_probabilities.values()), 1.0, places=5)
+        self.assertGreater(fc.mc_probabilities["Rafael Grossi"], fc.mc_probabilities["Mia Mottley"])
+        self.assertIn("kalshi_mc", fc.reasoning_markdown)
 
 
 if __name__ == "__main__":

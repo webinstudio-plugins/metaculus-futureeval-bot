@@ -89,7 +89,49 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Print verified active tournament registry and exit.",
     )
+    parser.add_argument(
+        "--check-apis",
+        action="store_true",
+        default=False,
+        help="Run a lightweight read-only external API health check (Polymarket/Manifold/Kalshi/Yahoo/FRED) before forecasting.",
+    )
     return parser.parse_args(argv)
+
+
+def run_external_api_healthcheck(evidence_engine: EvidenceEngine) -> dict:
+    """Quick, read-only health probe of $0 external market & macro data sources (never logs secrets)."""
+    status = {}
+    try:
+        catalog = evidence_engine.market_client._load_polymarket_catalog(limit=200)
+        status["polymarket_gamma"] = f"ok(markets={len(catalog)})" if catalog else "unavailable"
+    except Exception as exc:
+        status["polymarket_gamma"] = f"err:{type(exc).__name__}"
+
+    try:
+        _, m_st = evidence_engine.search_manifold("Will Bitcoin exceed $100,000 in 2026?", ["Bitcoin", "2026"], top_k=1)
+        status["manifold_api"] = m_st
+    except Exception as exc:
+        status["manifold_api"] = f"err:{type(exc).__name__}"
+
+    try:
+        k_cat = evidence_engine._load_kalshi_catalog(limit=200, max_pages=1)
+        status["kalshi_v2"] = f"ok(markets={len(k_cat)})" if k_cat else "unavailable"
+    except Exception as exc:
+        status["kalshi_v2"] = f"err:{type(exc).__name__}"
+
+    try:
+        snap = evidence_engine.financial_client.fetch_yahoo_series("^GSPC")
+        status["yahoo_finance"] = f"ok(^GSPC={snap.spot:.2f})" if snap else "unavailable"
+    except Exception as exc:
+        status["yahoo_finance"] = f"err:{type(exc).__name__}"
+
+    try:
+        fsnap = evidence_engine.financial_client.fetch_fred_series("DGS10")
+        status["fred_csv"] = f"ok(DGS10={fsnap.spot:.2f}%)" if fsnap else "unavailable"
+    except Exception as exc:
+        status["fred_csv"] = f"err:{type(exc).__name__}"
+
+    return status
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -133,6 +175,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "mode": "LIVE" if is_live else "DRY-RUN",
         "llm_providers": [p for p, _ in llm_specs],
         "tournaments": tournaments,
+        "resolved_tournaments": [],
         "processed": 0,
         "submitted": 0,
         "comments_posted": 0,
@@ -141,20 +184,45 @@ def main(argv: Optional[List[str]] = None) -> int:
         "total_spend_usd": 0.0,
     }
 
+    if args.check_apis:
+        api_health = run_external_api_healthcheck(evidence_engine)
+        summary["external_api_health"] = api_health
+        logger.info("External $0 API health: %s", json.dumps(api_health))
+
     for slug in tournaments:
-        logger.info("=== Fetching open questions for tournament: %s ===", slug)
+        resolved = client.resolve_tournament_target(slug)
+        query_key = resolved["query_key"]
+        summary["resolved_tournaments"].append(
+            {
+                "requested": slug,
+                "id": resolved.get("id"),
+                "slug": resolved.get("slug"),
+                "start_date": resolved.get("start_date"),
+                "forecasting_end_date": resolved.get("forecasting_end_date"),
+                "resolved_via": resolved.get("resolved_via"),
+            }
+        )
+        logger.info(
+            "=== Fetching open questions for tournament: %s (resolved id=%s slug=%s via=%s fend=%s) ===",
+            slug,
+            resolved.get("id"),
+            resolved.get("slug"),
+            resolved.get("resolved_via"),
+            resolved.get("forecasting_end_date"),
+        )
         try:
             questions = client.fetch_open_questions(
-                tournament=slug,
+                tournament=query_key,
                 limit=args.max_questions,
                 hydrate_details=True,
+                skip_hydrate_if_forecasted=args.skip_forecasted,
             )
         except Exception as exc:
-            logger.error("Failed to fetch questions for %s: %s", slug, exc)
+            logger.error("Failed to fetch questions for %s (key=%s): %s", slug, query_key, exc)
             summary["errors"] += 1
             continue
 
-        logger.info("Found %d forecastable open question(s) in %s", len(questions), slug)
+        logger.info("Found %d forecastable open question(s) in %s (id=%s)", len(questions), slug, resolved.get("id"))
         for q in questions[: args.max_questions]:
             if args.skip_forecasted and q.already_forecasted:
                 logger.info("Skipping already-forecasted q=%s (%s)", q.question_id, q.title[:60])
@@ -188,8 +256,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     val_disp = f"MC({len(forecast.mc_probabilities or {})} opts)"
                 mkt_cons = evidence.market_consensus(min_similarity=config.market_min_similarity)
                 mkt_disp = f"mkt={mkt_cons:.1%}" if mkt_cons is not None else "mkt=none"
+                q_disp = (
+                    f"quant={evidence.quant_signal.symbol}:{evidence.quant_signal.spot:.4g}"
+                    if evidence.quant_signal is not None
+                    else "quant=none"
+                )
                 logger.info(
-                    "[%s] post=%s q=%s (%s) -> %s | %s (n=%d) news=%d",
+                    "[%s] post=%s q=%s (%s) -> %s | %s (n=%d) %s news=%d",
                     summary["mode"],
                     q.post_id,
                     q.question_id,
@@ -197,12 +270,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                     val_disp,
                     mkt_disp,
                     len(evidence.market_signals),
+                    q_disp,
                     len(evidence.context_snippets),
                 )
             except Exception as exc:
                 err_text = str(exc)
-                if "already closed to forecasting" in err_text or "HTTP 405" in err_text:
-                    logger.info("Skipping closed question post=%s q=%s: %s", q.post_id, q.question_id, err_text)
+                err_low = err_text.lower()
+                if any(
+                    tok in err_low
+                    for tok in (
+                        "already closed to forecasting",
+                        "not yet open",
+                        "cannot be forecasted",
+                        "http 405",
+                    )
+                ):
+                    logger.info("Skipping unforecastable/closed question post=%s q=%s: %s", q.post_id, q.question_id, err_text)
                     summary["skipped"] += 1
                 else:
                     logger.exception("Error processing post=%s q=%s: %s", q.post_id, q.question_id, exc)

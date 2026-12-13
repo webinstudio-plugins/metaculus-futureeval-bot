@@ -2,8 +2,9 @@ name: Metaculus FutureEval & MiniBench Autopilot
 
 on:
   schedule:
-    # Run every 6 hours automatically (00:15, 06:15, 12:15, 18:15 UTC)
-    - cron: "15 */6 * * *"
+    # Run every 30 minutes at off-peak minutes (:17, :47 UTC) to catch 100% of
+    # 3-hour Fall FutureEval ($50k) & MiniBench ($1k) question windows despite cron jitter
+    - cron: "17,47 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -21,7 +22,12 @@ on:
       max_questions:
         description: "Max questions per tournament per run"
         required: false
-        default: "25"
+        default: "50"
+      check_apis:
+        description: "Run external $0 API health probe (Polymarket/Manifold/Kalshi/Yahoo/FRED)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -74,7 +80,8 @@ jobs:
           fi
 
           TOURNAMENTS="${{ github.event.inputs.tournaments || 'fall-futureeval-2026,minibench,market-pulse-26q4' }}"
-          MAX_Q="${{ github.event.inputs.max_questions || '25' }}"
+          MAX_Q="${{ github.event.inputs.max_questions || '50' }}"
+          CHECK_APIS="${{ github.event.inputs.check_apis || 'false' }}"
 
           ARGS=""
           IFS=',' read -ra SLUGS <<< "$TOURNAMENTS"
@@ -84,6 +91,10 @@ jobs:
               ARGS="$ARGS --tournament $trimmed"
             fi
           done
+
+          if [ "$CHECK_APIS" = "true" ]; then
+            ARGS="$ARGS --check-apis"
+          fi
 
           if [ "$MODE" = "live" ]; then
             python -m bot.run_tournament $ARGS --live --max-questions "$MAX_Q"

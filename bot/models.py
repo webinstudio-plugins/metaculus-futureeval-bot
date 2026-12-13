@@ -103,6 +103,9 @@ class EvidenceBundle:
     market_signals: List[MarketSignal] = field(default_factory=list)
     context_snippets: List[ContextSnippet] = field(default_factory=list)
     base_rate: Optional[BaseRateEstimate] = None
+    quant_signal: Optional[Any] = None  # Optional QuantitativeSignal from live financial/macro data
+    mc_market_probs: Optional[Dict[str, float]] = None  # Matched external MC option probabilities
+    mc_market_source: str = ""
     source_status: Dict[str, str] = field(default_factory=dict)
     gathered_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
@@ -144,6 +147,14 @@ class EvidenceBundle:
                     f"  - [{s.source.upper()}] {s.probability:.1%} "
                     f"(sim={s.similarity:.2f}, liq={s.liquidity:,.0f}, vol={s.volume_usd:,.0f}): {s.question}"
                 )
+        if self.quant_signal is not None:
+            lines.append(
+                f"Live Quantitative Market/Macro Signal ({self.quant_signal.source}/{self.quant_signal.symbol}): "
+                f"{self.quant_signal.reasoning}"
+            )
+        if self.mc_market_probs:
+            mc_disp = ", ".join(f"{k}: {v:.1%}" for k, v in sorted(self.mc_market_probs.items(), key=lambda kv: kv[1], reverse=True)[:5])
+            lines.append(f"External Multiple-Choice Market Odds ({self.mc_market_source}): {mc_disp}")
         if self.context_snippets:
             lines.append("Recent Public Context & News:")
             for c in self.context_snippets[:max_snippets]:

@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -23,12 +24,14 @@ from urllib.parse import quote_plus
 import requests
 
 from .config import BotConfig
+from .financial_signals import FinancialSignalClient
 from .market_consensus import (
     STOPWORDS,
     ExternalMarketConsensusClient,
     compute_effective_liquidity,
     compute_market_similarity,
     evaluate_market_match,
+    map_external_options_to_metaculus,
 )
 from .models import BaseRateEstimate, ContextSnippet, EvidenceBundle, MarketSignal, MetaculusQuestion
 
@@ -153,7 +156,12 @@ class EvidenceEngine:
             config=self.config,
             session=self.session,
         )
+        self.financial_client = FinancialSignalClient(
+            config=self.config,
+            session=self.session,
+        )
         self._kalshi_cache: Optional[List[Dict[str, Any]]] = None
+        self._kalshi_events_cache: Optional[List[Dict[str, Any]]] = None
 
     # === 1. Polymarket Gamma API (via ExternalMarketConsensusClient) ===
 
@@ -172,33 +180,116 @@ class EvidenceEngine:
             target_resolve_time=target_resolve_time,
         )
 
-    # === 2. Kalshi Public Trade API v2 ===
+    # === 2. Kalshi Public Trade API v2 (2026 fixed-point `_fp` & `_dollars` schema) ===
 
-    def _load_kalshi_catalog(self, limit: int = 200) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _safe_float(val: Any) -> float:
+        if val is None or val == "":
+            return 0.0
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    @classmethod
+    def _extract_kalshi_metrics(cls, m: Dict[str, Any]) -> Tuple[Optional[float], float, float]:
+        """Parse (yes_probability, volume_usd, liquidity_usd) from Kalshi v2 market JSON.
+
+        Supports both 2026 `volume_fp`/`open_interest_fp`/`yes_bid_dollars`/`yes_ask_dollars`/
+        `last_price_dollars` fields and legacy integer-cent `volume`/`liquidity`/`yes_bid`/`last_price`.
+        """
+        vol = max(
+            cls._safe_float(m.get("volume_fp")),
+            cls._safe_float(m.get("volume")),
+            cls._safe_float(m.get("volume_24h_fp")),
+        )
+        oi = max(
+            cls._safe_float(m.get("open_interest_fp")),
+            cls._safe_float(m.get("open_interest")),
+        )
+        liq = max(
+            cls._safe_float(m.get("liquidity_dollars")),
+            cls._safe_float(m.get("liquidity")),
+            oi,
+            0.25 * vol,
+        )
+
+        # Prefer tight live bid-ask midpoint in dollars, then last_price_dollars, then legacy cents
+        prob: Optional[float] = None
+        bid_d = cls._safe_float(m.get("yes_bid_dollars"))
+        ask_d = cls._safe_float(m.get("yes_ask_dollars"))
+        last_d = cls._safe_float(m.get("last_price_dollars"))
+
+        if 0.0 < bid_d <= ask_d < 1.0 and (ask_d - bid_d) <= 0.15:
+            prob = 0.5 * (bid_d + ask_d)
+        elif 0.0 < last_d < 1.0:
+            prob = last_d
+        elif 0.0 < bid_d <= ask_d <= 1.0:
+            prob = 0.5 * (bid_d + ask_d)
+        elif m.get("yes_bid") is not None and m.get("yes_ask") is not None:
+            bid_c = cls._safe_float(m.get("yes_bid"))
+            ask_c = cls._safe_float(m.get("yes_ask"))
+            if bid_c > 0 or ask_c > 0:
+                prob = 0.5 * (bid_c + ask_c) / 100.0
+        elif m.get("last_price") is not None:
+            prob = cls._safe_float(m.get("last_price")) / 100.0
+
+        if prob is not None and not (0.001 <= prob <= 0.999):
+            prob = None
+        return prob, vol, liq
+
+    def _load_kalshi_catalog(self, limit: int = 200, max_pages: int = 3) -> List[Dict[str, Any]]:
         if self._kalshi_cache is not None:
             return self._kalshi_cache
         url = "https://api.elections.kalshi.com/trade-api/v2/events"
+        events_all: List[Dict[str, Any]] = []
+        markets: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        t0 = time.monotonic()
         try:
-            resp = self.session.get(
-                url,
-                params={"status": "open", "with_nested_markets": "true", "limit": min(200, limit)},
-                timeout=min(6.0, self.config.market_timeout_sec),
-            )
-            if resp.status_code == 200:
-                events = resp.json().get("events", [])
-                markets: List[Dict[str, Any]] = []
-                for ev in events:
-                    ev_title = ev.get("title") or ""
-                    for m in ev.get("markets") or []:
+            for _ in range(max_pages):
+                if (time.monotonic() - t0) > 4.0 and events_all:
+                    break
+                params: Dict[str, Any] = {
+                    "status": "open",
+                    "with_nested_markets": "true",
+                    "limit": min(200, limit),
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                resp = self.session.get(
+                    url,
+                    params=params,
+                    timeout=min(5.5, self.config.market_timeout_sec),
+                )
+                if resp.status_code != 200:
+                    break
+                payload = resp.json()
+                batch = payload.get("events") or []
+                if not batch:
+                    break
+                events_all.extend(batch)
+                for ev in batch:
+                    ev_title = str(ev.get("title") or "").strip()
+                    ev_markets = ev.get("markets") or []
+                    is_multi = len(ev_markets) >= 2
+                    for m in ev_markets:
                         merged = dict(m)
                         merged["_event_title"] = ev_title
+                        merged["_is_multi_outcome"] = is_multi
                         markets.append(merged)
-                self._kalshi_cache = markets
-                return markets
+                cursor = payload.get("cursor")
+                if not cursor:
+                    break
+            self._kalshi_events_cache = events_all
+            self._kalshi_cache = markets
+            return markets
         except Exception as exc:
             logger.debug("Kalshi catalog error: %s", exc)
-        self._kalshi_cache = []
-        return []
+        self._kalshi_events_cache = events_all
+        self._kalshi_cache = markets
+        return markets
 
     def search_kalshi(
         self,
@@ -214,11 +305,22 @@ class EvidenceEngine:
         for m in catalog:
             if str(m.get("status", "")).lower() not in ("active", "open", ""):
                 continue
-            q_text = str(m.get("title") or m.get("_event_title") or "").strip()
+            m_title = str(m.get("title") or "").strip()
+            ev_title = str(m.get("_event_title") or "").strip()
+            sub_title = str(m.get("yes_sub_title") or "").strip()
+
+            # For multi-outcome events whose sub-markets all share the parent question title
+            # (e.g. "Who will the next Pope be?" + yes_sub_title="Pietro Parolin"), compose specific text
+            if m.get("_is_multi_outcome") and sub_title and (not m_title or m_title.lower() == ev_title.lower()):
+                q_text = f"{ev_title} ({sub_title})"
+            else:
+                q_text = m_title or ev_title
             if not q_text:
                 continue
-            vol = float(m.get("volume") or 0.0)
-            liq = float(m.get("liquidity") or 0.0)
+
+            prob, vol, liq = self._extract_kalshi_metrics(m)
+            if prob is None:
+                continue
             if vol < self.config.kalshi_min_volume and liq < 200.0:
                 continue
 
@@ -230,29 +332,6 @@ class EvidenceEngine:
                 candidate_end_time=m.get("close_time") or m.get("expiration_time"),
             )
             if not ev.is_match:
-                continue
-            # Kalshi prices are in cents (0-100) or dollars (`yes_bid_dollars`, `last_price_dollars`)
-            prob = None
-            if m.get("last_price_dollars") is not None:
-                try:
-                    prob = float(m["last_price_dollars"])
-                except (TypeError, ValueError):
-                    prob = None
-            elif m.get("yes_bid") is not None and m.get("yes_ask") is not None:
-                try:
-                    bid = float(m["yes_bid"])
-                    ask = float(m["yes_ask"])
-                    if bid > 0 or ask > 0:
-                        prob = 0.5 * (bid + ask) / 100.0
-                except (TypeError, ValueError):
-                    prob = None
-            elif m.get("last_price") is not None:
-                try:
-                    prob = float(m["last_price"]) / 100.0
-                except (TypeError, ValueError):
-                    prob = None
-
-            if prob is None or not (0.001 <= prob <= 0.999):
                 continue
 
             ticker = str(m.get("ticker") or "")
@@ -274,6 +353,65 @@ class EvidenceEngine:
             reverse=True,
         )
         return scored[:top_k], "ok"
+
+    def search_kalshi_mc(
+        self,
+        question_text: str,
+        options: Sequence[str],
+        target_resolve_time: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, float]], str]:
+        """Match multi-outcome Kalshi events onto Metaculus multiple-choice options."""
+        if not options or len(options) < 2:
+            return None, "no_options"
+        self._load_kalshi_catalog()
+        events = self._kalshi_events_cache or []
+        if not events:
+            return None, "unavailable"
+
+        best: Optional[Tuple[float, float, Dict[str, Any]]] = None
+        for ev in events:
+            ev_markets = ev.get("markets") or []
+            if len(ev_markets) < 2:
+                continue
+            ev_title = str(ev.get("title") or "").strip()
+            if not ev_title:
+                continue
+            match = evaluate_market_match(
+                question_text,
+                ev_title,
+                min_similarity=self.config.market_min_similarity,
+                target_resolve_time=target_resolve_time,
+                candidate_end_time=ev_markets[0].get("close_time") or ev_markets[0].get("expiration_time"),
+            )
+            if not match.is_match:
+                continue
+            total_vol = sum(self._extract_kalshi_metrics(m)[1] for m in ev_markets)
+            if total_vol < self.config.kalshi_min_volume:
+                continue
+            cand = (match.score, total_vol, ev)
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+
+        if best is None:
+            return None, "no_match"
+
+        score, total_vol, ev = best
+        ext_map: Dict[str, float] = {}
+        for m in ev.get("markets") or []:
+            if str(m.get("status", "")).lower() not in ("active", "open", ""):
+                continue
+            prob, _, _ = self._extract_kalshi_metrics(m)
+            if prob is None:
+                continue
+            label = str(m.get("yes_sub_title") or m.get("subtitle") or m.get("title") or "").strip()
+            if label:
+                ext_map[label] = prob
+
+        mapped = map_external_options_to_metaculus(ext_map, options)
+        if not mapped:
+            return None, "options_unaligned"
+        ev_ticker = str(ev.get("event_ticker") or "")
+        return mapped, f"kalshi_mc(event={ev_ticker},sim={score:.2f},vol={total_vol:.0f})"
 
     # === 3. Manifold Markets Public API (via ExternalMarketConsensusClient) ===
 
@@ -453,6 +591,37 @@ class EvidenceEngine:
             bundle.source_status["polymarket"] = poly_st
             bundle.source_status["kalshi"] = kalshi_st
             bundle.source_status["manifold"] = mani_st
+
+            # Multiple-choice external prediction market matching (Kalshi multi-outcome + Manifold MC)
+            if question.question_type == "multiple_choice" and question.options:
+                mc_probs, mc_src = self.search_kalshi_mc(
+                    question.title,
+                    question.options,
+                    target_resolve_time=target_resolve,
+                )
+                if mc_probs is None:
+                    mc_probs, mc_src = self.market_client.fetch_manifold_mc_consensus(
+                        question.title,
+                        question.options,
+                        terms,
+                        target_resolve_time=target_resolve,
+                    )
+                if mc_probs is not None:
+                    bundle.mc_market_probs = mc_probs
+                    bundle.mc_market_source = mc_src
+                bundle.source_status["mc_markets"] = mc_src
+
+            # Live $0 quantitative financial/macro/FX/crypto/sentiment signal (Yahoo/FRED/CoinGecko/FNG)
+            try:
+                q_sig = self.financial_client.analyze(question)
+                if q_sig is not None:
+                    bundle.quant_signal = q_sig
+                    bundle.source_status["quant_data"] = f"ok:{q_sig.source}:{q_sig.symbol}"
+                else:
+                    bundle.source_status["quant_data"] = "not_applicable"
+            except Exception as exc:
+                logger.debug("Financial signal analyze error: %s", exc)
+                bundle.source_status["quant_data"] = f"err:{type(exc).__name__}"
 
         if enable_web_context:
             news_snips, news_st = self.search_google_news_rss(terms, limit=4)

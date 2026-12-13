@@ -12,7 +12,7 @@ Verified live against https://www.metaculus.com/api/ on 2026-12-12:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -134,6 +134,151 @@ class MetaculusClient:
         """Return metadata for a specific tournament slug or numeric ID."""
         return self._request_with_retry("GET", f"/projects/tournaments/{slug_or_id}/")
 
+    @staticmethod
+    def _parse_iso_utc(ts: Optional[Any]) -> Optional[datetime]:
+        if not ts:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _minibench_date_candidates(now_utc: Optional[datetime] = None) -> List[str]:
+        """Generate candidate dated MiniBench slugs around current UTC week (biweekly Mondays)."""
+        now = now_utc or datetime.now(timezone.utc)
+        # Current week's Monday, previous week's Monday, next week's Monday, and today/tomorrow
+        monday = now - timedelta(days=now.weekday())
+        dates = [
+            monday,
+            monday + timedelta(days=7),
+            monday - timedelta(days=7),
+            now,
+            now + timedelta(days=1),
+        ]
+        out: List[str] = []
+        for dt in dates:
+            slug = f"minibench-{dt.strftime('%Y-%m-%d')}"
+            if slug not in out:
+                out.append(slug)
+        return out
+
+    def resolve_tournament_target(
+        self,
+        slug_or_id: str | int,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Dynamically resolve a tournament slug/ID (especially rolling `minibench`) to its live canonical ID.
+
+        Guarantees zero missed MiniBench rounds even if Metaculus aliases `minibench` to a new numeric ID
+        or renames an active round to `minibench-YYYY-MM-DD`.
+        """
+        now = now_utc or datetime.now(timezone.utc)
+        raw = str(slug_or_id).strip()
+        is_minibench_alias = raw.lower() == "minibench"
+
+        def _is_active_or_upcoming(meta: Dict[str, Any]) -> bool:
+            fend = self._parse_iso_utc(meta.get("forecasting_end_date"))
+            close = self._parse_iso_utc(meta.get("close_date"))
+            if fend is not None:
+                return fend > now
+            if close is not None:
+                return close > now
+            return bool(meta.get("is_ongoing", True))
+
+        # 1. Direct lookup on /api/projects/tournaments/{slug_or_id}/
+        direct_meta: Optional[Dict[str, Any]] = None
+        try:
+            direct_meta = self.fetch_tournament_meta(raw)
+        except MetaculusAPIError as exc:
+            logger.warning("Direct tournament lookup failed for %s: %s", raw, exc)
+
+        if direct_meta and direct_meta.get("id") is not None:
+            if not is_minibench_alias or _is_active_or_upcoming(direct_meta):
+                return {
+                    "requested": raw,
+                    "query_key": int(direct_meta["id"]),
+                    "id": int(direct_meta["id"]),
+                    "slug": str(direct_meta.get("slug") or raw),
+                    "name": str(direct_meta.get("name") or raw),
+                    "start_date": direct_meta.get("start_date"),
+                    "forecasting_end_date": direct_meta.get("forecasting_end_date"),
+                    "prize_pool": direct_meta.get("prize_pool"),
+                    "resolved_via": "direct_meta",
+                }
+
+        # 2. MiniBench rollover fallback: probe dated slugs (minibench-YYYY-MM-DD)
+        if is_minibench_alias:
+            for cand_slug in self._minibench_date_candidates(now):
+                try:
+                    cand_meta = self.fetch_tournament_meta(cand_slug)
+                    if cand_meta and cand_meta.get("id") is not None and _is_active_or_upcoming(cand_meta):
+                        logger.info(
+                            "Resolved rolling minibench alias via dated slug %s -> id=%s",
+                            cand_slug,
+                            cand_meta["id"],
+                        )
+                        return {
+                            "requested": raw,
+                            "query_key": int(cand_meta["id"]),
+                            "id": int(cand_meta["id"]),
+                            "slug": str(cand_meta.get("slug") or cand_slug),
+                            "name": str(cand_meta.get("name") or cand_slug),
+                            "start_date": cand_meta.get("start_date"),
+                            "forecasting_end_date": cand_meta.get("forecasting_end_date"),
+                            "prize_pool": cand_meta.get("prize_pool"),
+                            "resolved_via": "dated_minibench_probe",
+                        }
+                except MetaculusAPIError:
+                    continue
+
+            # 3. Last-resort public tournament scan for any ongoing minibench tournament
+            try:
+                all_t = self.fetch_tournaments()
+                ongoing_mb = [
+                    t for t in all_t
+                    if "minibench" in (str(t.get("slug") or "") + " " + str(t.get("name") or "")).lower()
+                    and _is_active_or_upcoming(t)
+                ]
+                if ongoing_mb:
+                    best = max(ongoing_mb, key=lambda t: int(t.get("id") or 0))
+                    return {
+                        "requested": raw,
+                        "query_key": int(best["id"]),
+                        "id": int(best["id"]),
+                        "slug": str(best.get("slug") or raw),
+                        "name": str(best.get("name") or raw),
+                        "start_date": best.get("start_date"),
+                        "forecasting_end_date": best.get("forecasting_end_date"),
+                        "prize_pool": best.get("prize_pool"),
+                        "resolved_via": "public_tournaments_scan",
+                    }
+            except MetaculusAPIError as exc:
+                logger.warning("Fallback tournaments scan failed: %s", exc)
+
+        # Preserve direct metadata if available even if ended, else fall back to raw string
+        if direct_meta and direct_meta.get("id") is not None:
+            return {
+                "requested": raw,
+                "query_key": int(direct_meta["id"]),
+                "id": int(direct_meta["id"]),
+                "slug": str(direct_meta.get("slug") or raw),
+                "name": str(direct_meta.get("name") or raw),
+                "start_date": direct_meta.get("start_date"),
+                "forecasting_end_date": direct_meta.get("forecasting_end_date"),
+                "prize_pool": direct_meta.get("prize_pool"),
+                "resolved_via": "direct_meta_ended",
+            }
+        return {
+            "requested": raw,
+            "query_key": raw,
+            "id": None,
+            "slug": raw,
+            "name": raw,
+            "resolved_via": "raw_fallback",
+        }
+
     def fetch_post_detail(self, post_id: int) -> Dict[str, Any]:
         """Fetch full post JSON including description, resolution_criteria, and fine_print."""
         return self._request_with_retry("GET", f"/posts/{post_id}/")
@@ -182,6 +327,7 @@ class MetaculusClient:
         post: Dict[str, Any],
         tournament_slug: Optional[str] = None,
         include_group_questions: bool = True,
+        allow_closed_or_resolved: bool = False,
     ) -> List[MetaculusQuestion]:
         """Parse a raw /api/posts/ object into one or more normalized MetaculusQuestions."""
         post_id = int(post["id"])
@@ -211,18 +357,19 @@ class MetaculusClient:
             if qtype not in cls.SUPPORTED_TYPES:
                 continue
             q_status = str(q.get("status") or "").lower()
-            if q_status in {"closed", "resolved"}:
-                continue
-            close_raw = q.get("scheduled_close_time") or q.get("actual_close_time")
-            if close_raw:
-                try:
-                    close_dt = datetime.fromisoformat(str(close_raw).replace("Z", "+00:00"))
-                    if close_dt.tzinfo is None:
-                        close_dt = close_dt.replace(tzinfo=timezone.utc)
-                    if close_dt <= now_utc:
-                        continue
-                except ValueError:
-                    pass
+            if not allow_closed_or_resolved:
+                if q_status in {"closed", "resolved"}:
+                    continue
+                close_raw = q.get("scheduled_close_time") or q.get("actual_close_time")
+                if close_raw:
+                    try:
+                        close_dt = datetime.fromisoformat(str(close_raw).replace("Z", "+00:00"))
+                        if close_dt.tzinfo is None:
+                            close_dt = close_dt.replace(tzinfo=timezone.utc)
+                        if close_dt <= now_utc:
+                            continue
+                    except ValueError:
+                        pass
 
             scaling_raw = q.get("scaling") or {}
             scaling = QuestionScaling(
@@ -299,8 +446,14 @@ class MetaculusClient:
         limit: int = 50,
         hydrate_details: bool = True,
         include_group_questions: bool = True,
+        skip_hydrate_if_forecasted: bool = True,
     ) -> List[MetaculusQuestion]:
-        """Fetch open forecastable questions for a tournament (or site-wide if tournament=None)."""
+        """Fetch open forecastable questions for a tournament (or site-wide if tournament=None).
+
+        When `skip_hydrate_if_forecasted=True`, avoids redundant per-post `GET /posts/{id}/`
+        hydration calls for posts whose questions have already been forecasted by this bot,
+        eliminating unnecessary API traffic and HTTP 429 rate-limit triggers.
+        """
         posts = self.fetch_posts(
             tournament=tournament,
             statuses="open",
@@ -315,7 +468,14 @@ class MetaculusClient:
                 tournament_slug=slug_str,
                 include_group_questions=include_group_questions,
             )
-            if hydrate_details and qs and not qs[0].description and not qs[0].resolution_criteria:
+            needs_hydration = (
+                hydrate_details
+                and bool(qs)
+                and not qs[0].description
+                and not qs[0].resolution_criteria
+                and (not skip_hydrate_if_forecasted or any(not q.already_forecasted for q in qs))
+            )
+            if needs_hydration:
                 try:
                     full_post = self.fetch_post_detail(int(post["id"]))
                     qs = self.parse_post_to_questions(
@@ -346,7 +506,12 @@ class MetaculusClient:
         questions: List[MetaculusQuestion] = []
         for post in posts:
             questions.extend(
-                self.parse_post_to_questions(post, tournament_slug=slug_str, include_group_questions=False)
+                self.parse_post_to_questions(
+                    post,
+                    tournament_slug=slug_str,
+                    include_group_questions=False,
+                    allow_closed_or_resolved=True,
+                )
             )
         return questions
 

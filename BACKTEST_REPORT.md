@@ -1,6 +1,6 @@
 # Metaculus FutureEval Autonomous Bot — Empirical Backtest & Live API Validation Report
 
-- **Generated:** `2026-12-12 14:52 UTC`
+- **Generated:** `2026-12-13 14:54 UTC`
 - **Mode:** Zero-API-Cost Statistical + Live Prediction-Market Calibration Pipeline (reproducible without paid LLM keys)
 - **API Verification:** Live HTTP GET against `https://www.metaculus.com/api/`, `https://api.manifold.markets/v0/`, `https://api.elections.kalshi.com/trade-api/v2/`, Wikipedia, Wikidata, and Google News RSS
 
@@ -13,9 +13,9 @@
    - **Natural Log Score:** `-0.34256` vs Naive `-0.69315` (**+0.3506 nats/question gain**)
    - **Metaculus Binary Baseline Score:** **`+50.58`** vs Naive `0.00` (positive baseline score beats chance; directional accuracy **`90.0%`**)
    - **5-Fold OOS CV Optimal Extremizing Factor $\alpha^*$:** mean = `2.140` (fold alphas: `[1.88, 2.16, 1.86, 2.4, 2.4]`)
-2. **Live Metaculus 2026 API Payload & Schema Audit (`15` live open questions across `bot-testing-area` & `metaculus-cup-fall-2026` + `22` real resolved questions from `fall-futureeval-2026` / `summer-futureeval-2026` / main site):**
+2. **Live Metaculus 2026 API Payload & Schema Audit (`15` live open questions across `bot-testing-area` & `metaculus-cup-fall-2026` + `25` real resolved questions from `fall-futureeval-2026` / `summer-futureeval-2026` / main site):**
    - **Schema & CDF Validation Pass Rate:** **`15/15` (100%)** across all 5 Metaculus question types (`binary`, `numeric`, `discrete`, `date`, `multiple_choice`)
-   - **2026 Unauthenticated API Finding:** Metaculus `/api/posts/` returns full open/resolved question metadata & scalings without auth, while scrubbing `question.resolution` and `aggregations.*.latest` to `null` (`0/22` visible unauthenticated) until `Authorization: Token <METACULUS_TOKEN>` is provided. Our strict pre-resolution Manifold `/v0/bets` backtest provides leak-free out-of-sample scoring immediately, and `backtest.py` seamlessly scores Metaculus resolutions directly once `METACULUS_TOKEN` is set.
+   - **2026 Unauthenticated API Finding:** Metaculus `/api/posts/` returns full open/resolved question metadata & scalings without auth, while scrubbing `question.resolution` and `aggregations.*.latest` to `null` (`0/25` visible unauthenticated) until `Authorization: Token <METACULUS_TOKEN>` is provided. Our strict pre-resolution Manifold `/v0/bets` backtest provides leak-free out-of-sample scoring immediately, and `backtest.py` seamlessly scores Metaculus resolutions directly once `METACULUS_TOKEN` is set.
 
 ---
 
@@ -64,21 +64,21 @@ Dataset: **40 real resolved binary forecasting questions** (empirical Yes rate =
 
 | Post ID | Q ID | Tournament | Type | Forecast Summary | Markets Matched | News/Wiki | Valid |
 |---:|---:|---|---|---|---|---:|:---:|
-| `46223` | `46450` | `bot-testing-area` | `multiple_choice` | MC(sum=1.0) | 4 | 7 | PASS |
+| `46223` | `46450` | `bot-testing-area` | `multiple_choice` | MC(sum=1.0) | 2 | 7 | PASS |
 | `46224` | `46451` | `bot-testing-area` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
 | `45517` | `45708` | `bot-testing-area` | `discrete` | CDF(72 pts) | 0 | 7 | PASS |
-| `43327` | `43332` | `bot-testing-area` | `binary` | P(Yes)=33.85% | 3 | 7 | PASS |
-| `43324` | `43326` | `bot-testing-area` | `date` | CDF(201 pts) | 2 | 7 | PASS |
+| `43327` | `43332` | `bot-testing-area` | `binary` | P(Yes)=40.59% | 0 | 7 | PASS |
+| `43324` | `43326` | `bot-testing-area` | `date` | CDF(201 pts) | 0 | 7 | PASS |
 | `43323` | `43325` | `bot-testing-area` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
-| `43321` | `43322` | `bot-testing-area` | `discrete` | CDF(17 pts) | 3 | 7 | PASS |
+| `43321` | `43322` | `bot-testing-area` | `discrete` | CDF(17 pts) | 0 | 7 | PASS |
 | `43325` | `43330` | `bot-testing-area` | `binary` | P(Yes)=44.11% | 0 | 7 | PASS |
-| `43325` | `43328` | `bot-testing-area` | `binary` | P(Yes)=33.65% | 0 | 7 | PASS |
-| `43325` | `43327` | `bot-testing-area` | `binary` | P(Yes)=33.65% | 0 | 7 | PASS |
 | `43325` | `43329` | `bot-testing-area` | `binary` | P(Yes)=33.65% | 0 | 7 | PASS |
-| `43322` | `43323` | `bot-testing-area` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
 | `43322` | `43324` | `bot-testing-area` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
 | `46904` | `47162` | `metaculus-cup-fall-2026` | `discrete` | CDF(11 pts) | 0 | 7 | PASS |
 | `46905` | `47163` | `metaculus-cup-fall-2026` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
+| `46923` | `47177` | `metaculus-cup-fall-2026` | `numeric` | CDF(201 pts) | 0 | 6 | PASS |
+| `46932` | `47186` | `metaculus-cup-fall-2026` | `binary` | P(Yes)=23.84% | 0 | 7 | PASS |
+| `46799` | `47060` | `metaculus-cup-fall-2026` | `binary` | P(Yes)=40.59% | 0 | 7 | PASS |
 
 ---
 
@@ -88,34 +88,34 @@ Validated exact 201-point (and variable-length `discrete`) CDF generation on rea
 
 | Q ID | Type | Title | CDF Points | Open Bounds (L, U) | Mean Log-Score Gain vs Uniform |
 |---:|---|---|---:|:---:|---:|
-| `46451` | `numeric` | What will net outlays by the US government be in millions of doll | 201 | `(True, True)` | `+0.2588` |
-| `45708` | `discrete` | What will the average new forecasters per day be on this question | 72 | `(True, True)` | `+0.2070` |
-| `43326` | `date` | When will martial law be lifted in at least 3/4 of Ukraine? | 201 | `(False, True)` | `+0.2196` |
-| `43325` | `numeric` | What will be Donald Trump's net approval on December 31, 2026? | 201 | `(True, True)` | `-0.0664` |
-| `43322` | `discrete` | How many of these 15 top US executive branch officials will be ou | 17 | `(False, False)` | `+0.1508` |
-| `43323` | `numeric` | What will the average interest rate on the US federal government' | 201 | `(True, True)` | `-0.7716` |
-| `43324` | `numeric` | What will the average interest rate on the US federal government' | 201 | `(True, True)` | `-0.1401` |
-| `47162` | `discrete` | How many regions in England will have Cold-Health Alerts on Decem | 11 | `(False, False)` | `+0.1622` |
-| `47163` | `numeric` | What first round vote share will Radomir Saičić win in the 2026 S | 201 | `(True, True)` | `+0.0691` |
+| `46451` | `numeric` | What will net outlays by the US government be in millions of doll | 201 | `(True, True)` | `+0.2554` |
+| `45708` | `discrete` | What will the average new forecasters per day be on this question | 72 | `(True, True)` | `+0.2037` |
+| `43326` | `date` | When will martial law be lifted in at least 3/4 of Ukraine? | 201 | `(False, True)` | `+0.2189` |
+| `43325` | `numeric` | What will be Donald Trump's net approval on December 31, 2026? | 201 | `(True, True)` | `-0.0945` |
+| `43322` | `discrete` | How many of these 15 top US executive branch officials will be ou | 17 | `(False, False)` | `+0.1343` |
+| `43324` | `numeric` | What will the average interest rate on the US federal government' | 201 | `(True, True)` | `+0.2125` |
+| `47162` | `discrete` | How many regions in England will have Cold-Health Alerts on Decem | 11 | `(False, False)` | `-0.6824` |
+| `47163` | `numeric` | What first round vote share will Radomir Saičić win in the 2026 S | 201 | `(True, True)` | `+0.1817` |
+| `47177` | `numeric` | What will be the weekly overall influenza hospital admission rate | 201 | `(True, True)` | `-0.2132` |
 
 ---
 
 ## 6. Live Recently Resolved Metaculus Questions Fetched (`fall-futureeval-2026` / `summer-futureeval-2026` / Main)
 
-Fetched **22** real resolved questions (type distribution: `{'multiple_choice': 9, 'binary': 10, 'discrete': 3}`; `15/15` sampled resolved structures passed full pipeline + payload validation).
+Fetched **25** real resolved questions (type distribution: `{'multiple_choice': 9, 'binary': 14, 'discrete': 2}`; `15/15` sampled resolved structures passed full pipeline + payload validation).
 
 | Post ID | Q ID | Tournament | Type | Actual Resolve Time | Title |
 |---:|---:|---|---|---|---|
 | `46814` | `47072` | `fall-futureeval-2026` | `multiple_choice` | `2026-12-11T17:41` | How many FOMC members will vote against the monetary policy action a |
 | `46813` | `47071` | `fall-futureeval-2026` | `multiple_choice` | `2026-12-08T19:31` | How many by-elections will the Liberal Party of Canada win on Decemb |
 | `46804` | `47065` | `fall-futureeval-2026` | `multiple_choice` | `2026-12-11T18:18` | How many awards will Grand Theft Auto VI win at The Game Awards 2026 |
+| `46803` | `47064` | `fall-futureeval-2026` | `multiple_choice` | `2026-12-12T19:42` | Who will win the 2026 NBA Cup? |
 | `46770` | `47027` | `fall-futureeval-2026` | `multiple_choice` | `2026-12-01T16:26` | Who will be elected leader of the Senate Democratic Caucus in the 12 |
 | `46769` | `47026` | `fall-futureeval-2026` | `binary` | `2026-12-11T15:58` | Will the Fed raise its median projection for the year-end 2027 feder |
 | `46753` | `47010` | `fall-futureeval-2026` | `binary` | `2026-12-03T19:01` | Will the fuel loading of the Palisades Nuclear Generating Station's  |
 | `46752` | `47009` | `fall-futureeval-2026` | `discrete` | `2026-12-11T18:02` | What will fiscal Q4 2026 GAAP diluted EPS be for Broadcom? |
+| `46751` | `47008` | `fall-futureeval-2026` | `binary` | `2026-12-12T18:21` | Will Donald Trump and Vladimir Putin meet in person or talk on the p |
 | `46626` | `46886` | `fall-futureeval-2026` | `multiple_choice` | `2026-12-11T17:28` | How many votes of no confidence will Thai PM Anutin Charnvirakul rec |
-| `46623` | `46883` | `fall-futureeval-2026` | `discrete` | `2026-12-03T14:41` | What will Salesforce report for GAAP diluted EPS for Q3 FY2027? |
-| `46622` | `46882` | `fall-futureeval-2026` | `multiple_choice` | `2026-12-03T14:21` | What will the first reported revenues after October 2026 be for Snow |
 | `45206` | `45401` | `summer-futureeval-2026` | `discrete` | `2026-09-08T19:49` | How many jobs will the U.S. economy add in August 2026? |
 | `45203` | `45395` | `summer-futureeval-2026` | `binary` | `2026-09-08T19:50` | Will a U.S. federal agency announce new or expanded model evaluation |
 
@@ -126,6 +126,8 @@ Fetched **22** real resolved questions (type distribution: `{'multiple_choice': 
 - **`polymarket`**: `unavailable_network` *(gracefully degraded on local ISP connection reset; automatically active on GitHub Actions US runners)*
 - **`kalshi`**: `ok`
 - **`manifold`**: `ok`
+- **`mc_markets`**: `options_unaligned`
+- **`quant_data`**: `not_applicable`
 - **`google_news_rss`**: `ok`
 - **`wikipedia`**: `ok`
 - **`wikidata`**: `ok`

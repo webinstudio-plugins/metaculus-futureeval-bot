@@ -250,12 +250,12 @@ def standardize_metaculus_cdf(
 ) -> List[float]:
     """Enforce ALL Metaculus API CDF validation constraints (2026 spec).
 
-    Constraints guaranteed:
+    Constraints guaranteed with strict safety margins:
     1. Length preserved (201 for numeric/date; inbound_outcome_count + 1 for discrete)
-    2. Closed lower bound -> cdf[0] == 0.0; Open lower bound -> cdf[0] >= 0.001
-    3. Closed upper bound -> cdf[-1] == 1.0; Open upper bound -> cdf[-1] <= 0.999
-    4. Strictly increasing with min step >= 0.01 / inbound_bins (0.00005 for 200 bins)
-    5. Maximum single-bin jump <= 0.20 * (200 / inbound_bins) * 0.95
+    2. Closed lower bound -> cdf[0] == 0.0; Open lower bound -> cdf[0] >= 0.001 (margin >= 0.0015)
+    3. Closed upper bound -> cdf[-1] == 1.0; Open upper bound -> cdf[-1] <= 0.999 (margin <= 0.9985)
+    4. Strictly increasing with min step >= 0.01 / inbound_bins (enforced with 1.05x safety margin)
+    5. Maximum single-bin jump <= 0.20 * (200 / inbound_bins) (enforced with 0.95x safety margin)
     """
     cdf = np.array(raw_cdf, dtype=float)
     n = len(cdf)
@@ -278,51 +278,79 @@ def standardize_metaculus_cdf(
     else:
         rescaled = np.clip((cdf - scale_lower) / inbound_mass, 0.0, 1.0)
 
-    # Mix with 1% uniform distribution to guarantee minimum slope & open-bound tails
+    # Mix with 1.5% uniform interior floor + 0.15% open-bound buffers for strict safety margins
+    open_margin = 0.0015
+    unif_floor = 0.015
     if open_lower_bound and open_upper_bound:
-        mixed = 0.988 * rescaled + 0.01 * locations + 0.001
+        scale_w = 1.0 - unif_floor - 2.0 * open_margin
+        mixed = scale_w * rescaled + unif_floor * locations + open_margin
     elif open_lower_bound:
-        mixed = 0.989 * rescaled + 0.01 * locations + 0.001
+        scale_w = 1.0 - unif_floor - open_margin
+        mixed = scale_w * rescaled + unif_floor * locations + open_margin
     elif open_upper_bound:
-        mixed = 0.989 * rescaled + 0.01 * locations
+        scale_w = 1.0 - unif_floor - open_margin
+        mixed = scale_w * rescaled + unif_floor * locations
     else:
-        mixed = 0.990 * rescaled + 0.01 * locations
+        scale_w = 1.0 - unif_floor
+        mixed = scale_w * rescaled + unif_floor * locations
 
-    # Operate in PMF space to cap max single-bin density while preserving boundary tails
-    pmf = np.diff(mixed, prepend=0.0, append=1.0)
-    pmf = np.maximum(pmf, 0.0)
-    cap = get_max_pmf_cap(n, include_wiggle_room=True)
+    # Clamp outer tail probabilities so inbound mass always has room for min-step requirements
+    lower_tail = 0.0 if not open_lower_bound else max(open_margin, min(0.95, float(mixed[0])))
+    upper_cdf = 1.0 if not open_upper_bound else min(1.0 - open_margin, max(lower_tail + 0.02, float(mixed[-1])))
+    if upper_cdf - lower_tail < 0.02:
+        if open_lower_bound and open_upper_bound:
+            mid_tail = min(0.97, max(0.03, 0.5 * (lower_tail + upper_cdf)))
+            lower_tail = max(open_margin, mid_tail - 0.015)
+            upper_cdf = min(1.0 - open_margin, lower_tail + 0.03)
+        elif open_lower_bound:
+            lower_tail = min(lower_tail, 0.98)
+            upper_cdf = 1.0
+        elif open_upper_bound:
+            lower_tail = 0.0
+            upper_cdf = max(upper_cdf, 0.02)
 
-    # Check if capping is feasible (inbound_bins * cap must >= inbound_mass)
-    inbound_target = float(mixed[-1] - mixed[0])
+    inbound_target = upper_cdf - lower_tail
     inbound_bins = n - 1
-    if inbound_bins * cap < inbound_target:
-        # Rare extreme discrete case with very few bins: relax to official uncapped safety margin
-        cap = max(cap, (inbound_target / inbound_bins) * 1.05)
 
-    def cap_pmf(scale: float) -> np.ndarray:
-        return np.concatenate([pmf[:1], np.minimum(cap, scale * pmf[1:-1]), pmf[-1:]])
+    # Box-constrained multiplicative projection in PMF space:
+    # Guarantees lo_bin <= p_i <= hi_bin for every bin AND sum(p_i) == inbound_target
+    lo_bin = (0.01 / inbound_bins) * 1.05
+    hi_bin = min(inbound_target, get_max_pmf_cap(n, include_wiggle_room=True))
+    if inbound_bins * hi_bin < inbound_target:
+        hi_bin = max(hi_bin, (inbound_target / inbound_bins) * 1.05)
 
-    lo, hi = 1.0, 1.0
+    raw_in_pmf = np.maximum(np.diff(mixed), 1e-12)
+
+    def proj_pmf(scale: float) -> np.ndarray:
+        return np.clip(scale * raw_in_pmf, lo_bin, hi_bin)
+
+    s_lo, s_hi = 0.0, 1.0
     for _ in range(100):
-        if float(cap_pmf(hi).sum()) >= 1.0:
+        if float(proj_pmf(s_hi).sum()) >= inbound_target:
             break
-        hi *= 1.25
+        s_hi *= 2.0
     for _ in range(80):
-        mid = 0.5 * (lo + hi)
-        if float(cap_pmf(mid).sum()) < 1.0:
-            lo = mid
+        s_mid = 0.5 * (s_lo + s_hi)
+        if float(proj_pmf(s_mid).sum()) < inbound_target:
+            s_lo = s_mid
         else:
-            hi = mid
-        if (hi - lo) < 1e-7:
+            s_hi = s_mid
+        if (s_hi - s_lo) <= 1e-12 * max(1.0, s_hi):
             break
 
-    final_pmf = cap_pmf(hi)
-    in_sum = float(final_pmf[1:-1].sum())
-    if in_sum > 0:
-        final_pmf[1:-1] *= inbound_target / in_sum
+    in_pmf = proj_pmf(0.5 * (s_lo + s_hi))
+    # Absorb tiny floating-point residual into bins strictly inside (lo_bin, hi_bin)
+    residual = inbound_target - float(in_pmf.sum())
+    if abs(residual) > 1e-12:
+        slack = (hi_bin - in_pmf) if residual > 0 else (in_pmf - lo_bin)
+        slack = np.maximum(slack, 0.0)
+        slack_sum = float(slack.sum())
+        if slack_sum > 1e-15:
+            in_pmf = np.clip(in_pmf + residual * (slack / slack_sum), lo_bin, hi_bin)
 
-    out_cdf = np.cumsum(final_pmf)[:-1]
+    out_cdf = np.empty(n, dtype=float)
+    out_cdf[0] = lower_tail
+    out_cdf[1:] = lower_tail + np.cumsum(in_pmf)
     out_cdf = np.round(out_cdf, 8)
 
     # Exact closed boundary enforcement after rounding
@@ -335,11 +363,14 @@ def standardize_metaculus_cdf(
     else:
         out_cdf[-1] = min(0.999, float(out_cdf[-1]))
 
-    # Final strict-monotonicity polish against rounding ties
-    min_step = 1e-6
-    for i in range(1, n):
-        if out_cdf[i] <= out_cdf[i - 1]:
-            out_cdf[i] = min(1.0 if not open_upper_bound else 0.999, out_cdf[i - 1] + min_step)
+    # Final strict-step polish against any 8-decimal rounding boundary tie
+    strict_min_step = (0.01 / inbound_bins) * 1.01
+    for i in range(1, n - 1):
+        if out_cdf[i] - out_cdf[i - 1] < strict_min_step:
+            out_cdf[i] = round(out_cdf[i - 1] + strict_min_step, 8)
+    for i in range(n - 2, 0, -1):
+        if out_cdf[i + 1] - out_cdf[i] < strict_min_step:
+            out_cdf[i] = round(out_cdf[i + 1] - strict_min_step, 8)
 
     return [round(float(x), 8) for x in out_cdf]
 
@@ -365,10 +396,9 @@ def build_cdf_from_quantiles(
         if 0.0 < float(q) < 1.0 and not math.isnan(float(v)) and not math.isinf(float(v))
     )
     if len(pairs) < 2:
-        # Fallback: mildly informative bell centered in the domain
-        mu = 0.5 * (rmin + rmax)
-        sigma = 0.25 * span
-        raw = norm.cdf(xaxis, loc=mu, scale=sigma)
+        # Fallback: mildly informative bell centered in transformed CDF grid space (respects log scaling!)
+        u = np.linspace(0.0, 1.0, n)
+        raw = norm.cdf(u, loc=0.5, scale=0.22)
         return standardize_metaculus_cdf(
             raw.tolist(),
             open_lower_bound=scaling.open_lower_bound,
@@ -455,14 +485,17 @@ def validate_metaculus_cdf(
         errors.append(f"Open upper bound requires cdf[-1]<=0.999, got {arr[-1]}")
 
     diffs = np.diff(arr)
-    min_allowed_step = 0.005 / max(1, expected_len - 1)
+    inbound_bins = max(1, expected_len - 1)
+    min_allowed_step = 0.01 / inbound_bins
     if float(diffs.min()) <= 0.0:
         errors.append(f"CDF not strictly increasing: min diff = {diffs.min()}")
-    elif float(diffs.min()) < min_allowed_step * 0.5:
-        errors.append(f"CDF min step {diffs.min():.8f} below safety floor")
+    elif float(diffs.min()) < min_allowed_step - 1e-9:
+        errors.append(
+            f"CDF min step {diffs.min():.8f} below Metaculus minimum {min_allowed_step:.8f}"
+        )
 
     max_allowed_pmf = get_max_pmf_cap(expected_len, include_wiggle_room=False)
-    if float(diffs.max()) > max_allowed_pmf + 1e-5:
+    if float(diffs.max()) > max_allowed_pmf + 1e-7:
         errors.append(f"CDF max step {diffs.max():.6f} exceeds Metaculus cap {max_allowed_pmf:.6f}")
 
     return len(errors) == 0, errors

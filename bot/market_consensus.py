@@ -47,6 +47,7 @@ SOURCE_RELIABILITY_WEIGHTS: Dict[str, float] = {
 POLYMARKET_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 POLYMARKET_SEARCH_URL = "https://gamma-api.polymarket.com/public-search"
 MANIFOLD_SEARCH_URL = "https://api.manifold.markets/v0/search-markets"
+MANIFOLD_MARKET_DETAIL_URL = "https://api.manifold.markets/v0/market/{market_id}"
 
 STOPWORDS: Set[str] = {
     "will", "the", "a", "an", "in", "on", "of", "to", "for", "by", "at", "be", "is", "are",
@@ -780,7 +781,7 @@ class ExternalMarketConsensusClient:
         self._polymarket_unavailable: bool = False
         self._polymarket_search_disabled: bool = False
 
-    def _load_polymarket_catalog(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def _load_polymarket_catalog(self, limit: int = 200) -> List[Dict[str, Any]]:
         """Fetch top active Polymarket binary markets by volume (cached once per run)."""
         if self._polymarket_unavailable:
             return []
@@ -860,7 +861,7 @@ class ExternalMarketConsensusClient:
         target_resolve_time: Optional[Any] = None,
     ) -> Tuple[List[MarketSignal], str]:
         """Query Polymarket Gamma API and return strictly matched high-volume binary signals."""
-        catalog = self._load_polymarket_catalog(limit=50)
+        catalog = self._load_polymarket_catalog(limit=200)
         if self._polymarket_unavailable:
             return [], "unavailable_network"
 
@@ -923,14 +924,22 @@ class ExternalMarketConsensusClient:
 
         # If catalog lacked a near-exact match, try public-search with query keywords
         if query_terms and (not scored or scored[0].similarity < 0.72):
-            term = " ".join(query_terms[:4]).strip()
-            extra = [
-                m
-                for m in self._search_polymarket_events(term)
-                if str(m.get("id") or m.get("conditionId") or "") not in seen_ids
-            ]
-            if extra:
-                scored.extend(score_markets(extra))
+            search_queries = [" ".join(query_terms[:4]).strip()]
+            if len(query_terms) >= 2:
+                short_q = " ".join(query_terms[:2]).strip()
+                if short_q and short_q not in search_queries:
+                    search_queries.append(short_q)
+            for term in search_queries:
+                extra = []
+                for m in self._search_polymarket_events(term):
+                    mid = str(m.get("id") or m.get("conditionId") or "")
+                    if mid and mid not in seen_ids:
+                        seen_ids.add(mid)
+                        extra.append(m)
+                if extra:
+                    scored.extend(score_markets(extra))
+                if scored and max(s.similarity for s in scored) >= 0.72:
+                    break
 
         scored.sort(
             key=lambda s: (s.similarity, compute_effective_liquidity(s), s.volume_usd),
@@ -1075,3 +1084,179 @@ class ExternalMarketConsensusClient:
         )
         res.source_status = {"polymarket": poly_st, "manifold": mani_st}
         return res
+
+    def fetch_manifold_mc_consensus(
+        self,
+        question_text: str,
+        options: Sequence[str],
+        query_terms: Sequence[str],
+        target_resolve_time: Optional[Any] = None,
+    ) -> Tuple[Optional[Dict[str, float]], str]:
+        """Match an open Manifold MULTIPLE_CHOICE market and map its answer probabilities to options."""
+        if not options or len(options) < 2:
+            return None, "no_options"
+        term = " ".join(query_terms[:4]).strip()
+        if not term:
+            return None, "empty_query"
+        try:
+            resp = self.session.get(
+                MANIFOLD_SEARCH_URL,
+                params={
+                    "term": term,
+                    "filter": "open",
+                    "sort": "liquidity",
+                    "limit": 6,
+                    "contractType": "MULTIPLE_CHOICE",
+                },
+                timeout=self.timeout_sec,
+            )
+            if resp.status_code != 200:
+                return None, f"http_{resp.status_code}"
+            markets = resp.json()
+            if not isinstance(markets, list):
+                return None, "invalid_payload"
+        except Exception as exc:
+            return None, f"err:{type(exc).__name__}"
+
+        best_market: Optional[Tuple[float, float, Dict[str, Any]]] = None
+        for m in markets:
+            if not isinstance(m, dict) or bool(m.get("isResolved", False)):
+                continue
+            liq = float(m.get("totalLiquidity") or 0.0)
+            if liq < self.config.manifold_min_liquidity:
+                continue
+            q_text = str(m.get("question") or "").strip()
+            ev = evaluate_market_match(
+                question_text,
+                q_text,
+                min_similarity=self.config.market_min_similarity,
+                target_resolve_time=target_resolve_time,
+                candidate_end_time=m.get("closeTime"),
+            )
+            if not ev.is_match:
+                continue
+            cand = (ev.score, liq, m)
+            if best_market is None or (cand[0], cand[1]) > (best_market[0], best_market[1]):
+                best_market = cand
+
+        if best_market is None:
+            return None, "no_match"
+
+        score, liq, market_meta = best_market
+        mid = str(market_meta.get("id") or "")
+        if not mid:
+            return None, "missing_id"
+
+        try:
+            detail_resp = self.session.get(
+                MANIFOLD_MARKET_DETAIL_URL.format(market_id=mid),
+                timeout=self.timeout_sec,
+            )
+            if detail_resp.status_code != 200:
+                return None, f"detail_http_{detail_resp.status_code}"
+            detail = detail_resp.json()
+        except Exception as exc:
+            return None, f"detail_err:{type(exc).__name__}"
+
+        answers = detail.get("answers") or []
+        ext_map: Dict[str, float] = {}
+        for ans in answers:
+            if not isinstance(ans, dict):
+                continue
+            label = str(ans.get("text") or "").strip()
+            prob = ans.get("probability")
+            if not label or prob is None:
+                continue
+            try:
+                p_f = float(prob)
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= p_f <= 1.0 and math.isfinite(p_f):
+                ext_map[label] = p_f
+
+        mapped = map_external_options_to_metaculus(ext_map, options)
+        if not mapped:
+            return None, "options_unaligned"
+        return mapped, f"manifold_mc(id={mid},sim={score:.2f},liq={liq:.0f})"
+
+
+def _normalize_option_tokens(label: str) -> Set[str]:
+    cleaned = re.sub(r"[^a-z0-9\+\-\.\s]", " ", label.lower())
+    return {t.strip(".-") for t in cleaned.split() if len(t.strip(".-")) >= 1}
+
+
+def map_external_options_to_metaculus(
+    external_probs: Dict[str, float],
+    metaculus_options: Sequence[str],
+) -> Optional[Dict[str, float]]:
+    """Strictly align external multi-outcome probabilities onto Metaculus multiple-choice options."""
+    if not external_probs or len(metaculus_options) < 2:
+        return None
+
+    ext_items = [(k.strip(), float(v), _normalize_option_tokens(k)) for k, v in external_probs.items() if k.strip()]
+    matched: Dict[str, float] = {}
+    used_ext: Set[str] = set()
+    other_opt: Optional[str] = None
+
+    for opt in metaculus_options:
+        opt_low = opt.strip().lower()
+        if opt_low in ("other", "someone else", "none of the above", "none"):
+            other_opt = opt
+            continue
+
+        opt_toks = _normalize_option_tokens(opt)
+        best_key: Optional[str] = None
+        best_prob: float = 0.0
+        best_score: float = 0.0
+
+        for ek, ev, etoks in ext_items:
+            if ek in used_ext:
+                continue
+            ek_low = ek.lower()
+            if opt_low == ek_low:
+                score = 1.0
+            elif opt_low in ek_low or ek_low in opt_low:
+                if len(min(opt_low, ek_low, key=len)) >= 4:
+                    score = 0.85
+                else:
+                    score = 0.0
+            elif opt_toks and etoks:
+                inter = opt_toks & etoks
+                if not inter:
+                    score = 0.0
+                else:
+                    jac = len(inter) / len(opt_toks | etoks)
+                    ov = len(inter) / min(len(opt_toks), len(etoks))
+                    score = 0.55 * jac + 0.45 * ov
+            else:
+                score = 0.0
+
+            if score > best_score:
+                best_score = score
+                best_key = ek
+                best_prob = ev
+
+        if best_key is not None and best_score >= 0.55:
+            matched[opt] = max(0.005, min(0.995, best_prob))
+            used_ext.add(best_key)
+
+    min_required = max(2, math.ceil(len(metaculus_options) * 0.5))
+    if len(matched) < min_required:
+        return None
+    matched_sum = sum(matched.values())
+    if matched_sum < 0.25:
+        return None
+
+    # Fill any unmatched "Other" bucket with residual probability mass
+    if other_opt is not None and other_opt not in matched:
+        matched[other_opt] = max(0.01, min(0.80, 1.0 - matched_sum))
+
+    # Fill any remaining unmatched options with a conservative residual floor
+    unmatched = [o for o in metaculus_options if o not in matched]
+    if unmatched:
+        rem = max(0.02 * len(unmatched), 1.0 - sum(matched.values()))
+        each = max(0.005, rem / len(unmatched))
+        for o in unmatched:
+            matched[o] = each
+
+    return matched

@@ -108,25 +108,17 @@ class EvidenceBundle:
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
 
-    def market_consensus(self) -> Optional[float]:
-        """Compute similarity- and log-volume-weighted probability across matched markets."""
+    def market_consensus(self, min_similarity: float = 0.50) -> Optional[float]:
+        """Compute liquidity-weighted log-odds consensus probability across matched external markets."""
         if not self.market_signals:
             return None
-        import math
+        from .market_consensus import compute_market_consensus
 
-        num = 0.0
-        den = 0.0
-        for sig in self.market_signals:
-            if sig.similarity < 0.22:
-                continue
-            vol_weight = 1.0 + math.log1p(max(0.0, sig.volume_usd)) * 0.35
-            source_mult = {"polymarket": 1.35, "kalshi": 1.25, "manifold": 1.0}.get(sig.source, 1.0)
-            w = (sig.similarity ** 2) * vol_weight * source_mult
-            num += w * sig.probability
-            den += w
-        if den <= 0.0:
-            return None
-        return max(0.01, min(0.99, num / den))
+        result = compute_market_consensus(
+            self.market_signals,
+            min_similarity=min_similarity,
+        )
+        return result.probability
 
     def to_prompt_context(self, max_snippets: int = 6) -> str:
         """Compact, structured prompt text for LLM forecasters and reasoning comments."""
@@ -137,10 +129,20 @@ class EvidenceBundle:
                 f"{self.base_rate.prior_probability:.1%} — {self.base_rate.rationale}"
             )
         if self.market_signals:
-            lines.append("Prediction Market Signals:")
+            from .market_consensus import compute_market_consensus
+
+            cons = compute_market_consensus(self.market_signals)
+            if cons.probability is not None:
+                lines.append(
+                    f"External Prediction Market Consensus (log-odds, liquidity-weighted): "
+                    f"{cons.probability:.1%} (adaptive_w={cons.adaptive_weight:.2f}, "
+                    f"sources={','.join(cons.sources_used)}, eff_liq={cons.total_effective_liquidity:,.0f})"
+                )
+            lines.append("Matched External Prediction Markets (Polymarket/Manifold/Kalshi):")
             for s in self.market_signals[:5]:
                 lines.append(
-                    f"  - [{s.source.upper()}] {s.probability:.1%} (sim={s.similarity:.2f}, vol={s.volume_usd:.0f}): {s.question}"
+                    f"  - [{s.source.upper()}] {s.probability:.1%} "
+                    f"(sim={s.similarity:.2f}, liq={s.liquidity:,.0f}, vol={s.volume_usd:,.0f}): {s.question}"
                 )
         if self.context_snippets:
             lines.append("Recent Public Context & News:")

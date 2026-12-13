@@ -6,9 +6,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+import requests
 
 from bot.calibration import (
     brier_score,
@@ -26,8 +27,14 @@ from bot.calibration import (
     validate_metaculus_cdf,
 )
 from bot.config import BotConfig
-from bot.evidence_engine import compute_market_similarity, estimate_base_rate, extract_query_terms
+from bot.evidence_engine import EvidenceEngine, compute_market_similarity, estimate_base_rate, extract_query_terms
 from bot.forecaster import EnsembleForecaster, estimate_token_cost_usd, extract_json_object
+from bot.market_consensus import (
+    ExternalMarketConsensusClient,
+    blend_prior_with_market_consensus,
+    compute_market_consensus,
+    evaluate_market_match,
+)
 from bot.metaculus_client import MetaculusClient
 from bot.models import EvidenceBundle, MarketSignal, MetaculusQuestion, QuestionScaling
 
@@ -294,6 +301,435 @@ class TestPayloadComplianceDryRunAndGuardrails(unittest.TestCase):
         self.assertFalse(f._can_spend(0.02))
         parsed = extract_json_object('Here is output:\n```json\n{"probability": 0.64, "reasoning": "ok"}\n```')
         self.assertEqual(parsed["probability"], 0.64)
+
+
+class TestExternalMarketConsensus(unittest.TestCase):
+    """High-precision external prediction market matching, consensus, timeout, and zero-leakage tests."""
+
+    def test_exact_and_alias_semantic_matches_accepted(self) -> None:
+        ev1 = evaluate_market_match(
+            "Will the Federal Reserve cut interest rates in March 2027?",
+            "Will the Fed cut interest rates at the March 2027 FOMC meeting?",
+        )
+        self.assertTrue(ev1.is_match, ev1)
+        self.assertGreaterEqual(ev1.score, 0.60)
+        self.assertIn("fed", ev1.shared_entities)
+
+        # Boundary equivalence: "before January 1, 2027" == "by the end of 2026"
+        ev2 = evaluate_market_match(
+            "Will Tesla deliver a Cybercab to a retail customer before January 1, 2027?",
+            "Will Tesla deliver a Cybercab to a retail customer by the end of 2026?",
+        )
+        self.assertTrue(ev2.is_match, ev2)
+        self.assertGreaterEqual(ev2.score, 0.70)
+
+        # Currency shorthand equivalence: "$150,000" == "$150k"
+        ev3 = evaluate_market_match(
+            "Will Bitcoin exceed $150,000 before December 31, 2026?",
+            "Will BTC exceed $150k by December 31, 2026?",
+        )
+        self.assertTrue(ev3.is_match, ev3)
+        self.assertGreaterEqual(ev3.score, 0.70)
+
+    def test_false_positive_rejections(self) -> None:
+        # 1. Completely unrelated topic
+        ev_unrelated = evaluate_market_match(
+            "Will OpenAI release GPT-5 before July 2026?",
+            "Will the Bank of Japan hike interest rates in July 2026?",
+        )
+        self.assertFalse(ev_unrelated.is_match)
+
+        # 2. Same entity & same year, completely different event (OpenAI GPT-5 vs OpenAI IPO)
+        ev_same_ent = evaluate_market_match(
+            "Will OpenAI release GPT-5 before July 2026?",
+            "Will OpenAI go public via an IPO in 2026?",
+        )
+        self.assertFalse(ev_same_ent.is_match)
+        self.assertIn(ev_same_ent.rejection_reason, ("insufficient_token_overlap", "low_similarity"))
+
+        # 3. Same verb & year, completely different entities (SpaceX Starship vs Blue Origin New Glenn)
+        ev_diff_ent = evaluate_market_match(
+            "Will SpaceX launch Starship successfully in 2027?",
+            "Will Blue Origin launch New Glenn successfully in 2027?",
+        )
+        self.assertFalse(ev_diff_ent.is_match)
+        self.assertEqual(ev_diff_ent.rejection_reason, "entity_mismatch")
+
+        # 4. Same entity & verb & year, mismatched numeric price threshold ($150k vs $100k)
+        ev_thresh = evaluate_market_match(
+            "Will Bitcoin exceed $150,000 before December 31, 2026?",
+            "Will Bitcoin exceed $100,000 before December 31, 2026?",
+        )
+        self.assertFalse(ev_thresh.is_match)
+        self.assertEqual(ev_thresh.rejection_reason, "threshold_mismatch")
+
+    def test_negation_direction_and_year_month_mismatch_rejections(self) -> None:
+        # Negation flip
+        ev_neg = evaluate_market_match(
+            "Will the Fed cut interest rates in March 2027?",
+            "Will the Fed NOT cut interest rates in March 2027?",
+        )
+        self.assertFalse(ev_neg.is_match)
+        self.assertEqual(ev_neg.rejection_reason, "negation_mismatch")
+
+        # Directional antonym flip (cut vs hike)
+        ev_dir = evaluate_market_match(
+            "Will the Fed cut interest rates in March 2027?",
+            "Will the Fed hike interest rates in March 2027?",
+        )
+        self.assertFalse(ev_dir.is_match)
+        self.assertEqual(ev_dir.rejection_reason, "direction_mismatch")
+
+        # Year mismatch (2027 vs 2025)
+        ev_year = evaluate_market_match(
+            "Will Tesla deliver a Cybercab before 2027?",
+            "Will Tesla deliver a Cybercab before 2025?",
+        )
+        self.assertFalse(ev_year.is_match)
+        self.assertEqual(ev_year.rejection_reason, "year_mismatch")
+
+        # Calendar month mismatch within same year (March vs September FOMC)
+        ev_month = evaluate_market_match(
+            "Will the Fed cut interest rates at the March 2027 FOMC meeting?",
+            "Will the Fed cut interest rates at the September 2027 FOMC meeting?",
+        )
+        self.assertFalse(ev_month.is_match)
+        self.assertEqual(ev_month.rejection_reason, "deadline_month_mismatch")
+
+    def test_liquidity_weighted_log_odds_consensus_and_adaptive_blend_cap(self) -> None:
+        low_liq = MarketSignal(
+            source="manifold",
+            market_id="m_low",
+            question="Will the Fed cut interest rates in March 2027?",
+            probability=0.20,
+            similarity=0.85,
+            volume_usd=1000.0,
+            liquidity=300.0,
+            url="https://manifold.markets/example/fed-cut-mar-2027",
+        )
+        high_liq = MarketSignal(
+            source="polymarket",
+            market_id="p_high",
+            question="Will the Fed cut interest rates at the March 2027 FOMC meeting?",
+            probability=0.82,
+            similarity=0.85,
+            volume_usd=800_000.0,
+            liquidity=250_000.0,
+            url="https://polymarket.com/event/fed-cut-march-2027",
+        )
+        cons = compute_market_consensus([low_liq, high_liq], min_similarity=0.50, max_blend_weight=0.65)
+        self.assertIsNotNone(cons.probability)
+        # High-liquidity Polymarket (0.82) must heavily outweigh low-liquidity Manifold (0.20)
+        self.assertGreater(cons.probability, 0.72)
+        self.assertLessEqual(cons.probability, 0.99)
+        self.assertGreaterEqual(cons.probability, 0.01)
+        # Adaptive weight is strictly capped at <= 0.65 even with deep multi-source liquidity
+        self.assertLessEqual(cons.adaptive_weight, 0.65)
+        self.assertGreaterEqual(cons.adaptive_weight, 0.50)
+        self.assertEqual(set(cons.sources_used), {"polymarket", "manifold"})
+
+        # Lower similarity & lower liquidity -> meaningfully smaller adaptive blend weight
+        mod_sig = MarketSignal(
+            source="manifold",
+            market_id="m_mod",
+            question="Fed cut rates March 2027",
+            probability=0.82,
+            similarity=0.52,
+            volume_usd=500.0,
+            liquidity=220.0,
+        )
+        cons_mod = compute_market_consensus([mod_sig], min_similarity=0.50, max_blend_weight=0.65)
+        self.assertLess(cons_mod.adaptive_weight, cons.adaptive_weight)
+
+        # Verify genuine log-odds pooling (not linear average): equal-weight (0.20, 0.90) -> 0.600, not 0.550
+        eq_a = MarketSignal(
+            source="manifold", market_id="eq_a", question="Fed rate cut March 2027",
+            probability=0.20, similarity=0.80, volume_usd=5000.0, liquidity=1000.0,
+        )
+        eq_b = MarketSignal(
+            source="manifold", market_id="eq_b", question="Fed rate cut March 2027",
+            probability=0.90, similarity=0.80, volume_usd=5000.0, liquidity=1000.0,
+        )
+        cons_eq = compute_market_consensus([eq_a, eq_b], min_similarity=0.50)
+        self.assertAlmostEqual(cons_eq.probability, 0.60, places=3)
+
+        # Blending extreme prior + extreme consensus stays strictly within [0.01, 0.99]
+        extreme_sig = MarketSignal(
+            source="polymarket", market_id="p_ext", question="Extreme match",
+            probability=0.9999, similarity=0.98, volume_usd=5_000_000.0, liquidity=1_000_000.0,
+        )
+        cons_ext = compute_market_consensus([extreme_sig])
+        blended_ext = blend_prior_with_market_consensus(0.999, cons_ext)
+        self.assertLessEqual(blended_ext, 0.99)
+        self.assertGreaterEqual(blended_ext, 0.01)
+
+    def test_api_liquidity_volume_filters_and_outcome_validation(self) -> None:
+        cfg = BotConfig(
+            manifold_min_liquidity=200.0,
+            polymarket_min_volume=5000.0,
+            market_min_similarity=0.50,
+            market_timeout_sec=5.0,
+        )
+        client = ExternalMarketConsensusClient(cfg)
+
+        poly_payload = [
+            # Valid high-volume Yes/No match
+            {
+                "id": "poly_good",
+                "question": "Will the Fed cut interest rates in March 2027?",
+                "outcomes": '["Yes", "No"]',
+                "outcomePrices": '["0.76", "0.24"]',
+                "volumeNum": 125000,
+                "liquidityNum": 45000,
+                "slug": "fed-cut-march-2027",
+                "closed": False,
+                "active": True,
+            },
+            # Rejected: volume below $5000 threshold
+            {
+                "id": "poly_low_vol",
+                "question": "Will the Fed cut interest rates in March 2027?",
+                "outcomes": '["Yes", "No"]',
+                "outcomePrices": '["0.15", "0.85"]',
+                "volumeNum": 1200,
+                "liquidityNum": 400,
+                "closed": False,
+                "active": True,
+            },
+            # Rejected: non-Yes/No outcomes (e.g. sports matchup)
+            {
+                "id": "poly_non_binary",
+                "question": "Will the Fed cut interest rates in March 2027?",
+                "outcomes": '["Cut 25bps", "Hold"]',
+                "outcomePrices": '["0.50", "0.50"]',
+                "volumeNum": 90000,
+                "liquidityNum": 20000,
+                "closed": False,
+                "active": True,
+            },
+        ]
+        manifold_payload = [
+            # Valid liquid match (liquidity >= 200)
+            {
+                "id": "mani_good",
+                "question": "Will the Federal Reserve cut interest rates in March 2027?",
+                "probability": 0.72,
+                "totalLiquidity": 850.0,
+                "volume": 9500.0,
+                "outcomeType": "BINARY",
+                "isResolved": False,
+                "url": "https://manifold.markets/user/fed-cut-mar-2027",
+            },
+            # Rejected: low liquidity (< 200)
+            {
+                "id": "mani_illiquid",
+                "question": "Will the Federal Reserve cut interest rates in March 2027?",
+                "probability": 0.10,
+                "totalLiquidity": 95.0,
+                "volume": 300.0,
+                "outcomeType": "BINARY",
+                "isResolved": False,
+            },
+            # Rejected: already resolved (zero-leakage guard)
+            {
+                "id": "mani_resolved",
+                "question": "Will the Federal Reserve cut interest rates in March 2027?",
+                "probability": 0.99,
+                "totalLiquidity": 2000.0,
+                "volume": 20000.0,
+                "outcomeType": "BINARY",
+                "isResolved": True,
+            },
+            # Rejected: wrong year
+            {
+                "id": "mani_wrong_year",
+                "question": "Will the Federal Reserve cut interest rates in March 2025?",
+                "probability": 0.05,
+                "totalLiquidity": 3000.0,
+                "volume": 40000.0,
+                "outcomeType": "BINARY",
+                "isResolved": False,
+            },
+        ]
+
+        def fake_get(url: str, params=None, timeout=None, **kwargs):
+            # Enforce short timeout <= 6.0s on every external market request
+            self.assertIsNotNone(timeout)
+            self.assertLessEqual(float(timeout), 6.0)
+            resp = MagicMock()
+            resp.status_code = 200
+            if "polymarket" in url:
+                resp.json.return_value = poly_payload
+            else:
+                resp.json.return_value = manifold_payload
+            return resp
+
+        with patch.object(client.session, "get", side_effect=fake_get):
+            cons = client.gather_consensus(
+                question_text="Will the Fed cut interest rates at the March 2027 FOMC meeting?",
+                query_terms=["Fed", "interest", "rates", "2027"],
+            )
+
+        self.assertEqual(len(cons.matched_signals), 2)
+        self.assertEqual({s.market_id for s in cons.matched_signals}, {"poly_good", "mani_good"})
+        self.assertIsNotNone(cons.probability)
+        self.assertTrue(0.72 <= cons.probability <= 0.77)
+
+    def test_graceful_timeout_and_http_error_handling(self) -> None:
+        cfg = BotConfig(market_timeout_sec=4.0)
+        engine = EvidenceEngine(cfg)
+        q = MetaculusQuestion(
+            post_id=77,
+            question_id=777,
+            title="Will the Fed cut interest rates in March 2027?",
+            question_type="binary",
+            status="open",
+            url="",
+        )
+
+        # Simulate timeout on all external market APIs -> must never raise, returns empty signals
+        with patch.object(engine.session, "get", side_effect=requests.Timeout("read timed out")):
+            bundle = engine.gather(q, enable_markets=True, enable_web_context=False)
+            self.assertEqual(bundle.market_signals, [])
+            self.assertEqual(bundle.source_status["polymarket"], "unavailable_network")
+            self.assertEqual(bundle.source_status["manifold"], "timeout")
+            self.assertIsNone(bundle.market_consensus())
+
+        # Simulate HTTP 429 rate-limit response -> graceful empty return
+        rate_limited = MagicMock()
+        rate_limited.status_code = 429
+        engine2 = EvidenceEngine(cfg)
+        with patch.object(engine2.session, "get", return_value=rate_limited):
+            sigs_m, st_m = engine2.search_manifold(q.title, ["Fed", "2027"])
+            self.assertEqual(sigs_m, [])
+            self.assertEqual(st_m, "http_429")
+
+    def test_forecaster_cites_external_markets_and_preserves_zero_leakage(self) -> None:
+        cfg = BotConfig(
+            openai_api_key="",
+            anthropic_api_key="",
+            gemini_api_key="",
+            openrouter_api_key="",
+            market_max_blend_weight=0.65,
+        )
+        forecaster = EnsembleForecaster(cfg)
+        matched_title = "Will the Fed cut interest rates at the March 2027 FOMC meeting?"
+        ev = EvidenceBundle(
+            question_id=888,
+            query_terms=["Fed", "interest", "rates", "2027"],
+            market_signals=[
+                MarketSignal(
+                    source="polymarket",
+                    market_id="pm_888",
+                    question=matched_title,
+                    probability=0.80,
+                    similarity=0.90,
+                    volume_usd=350_000.0,
+                    liquidity=120_000.0,
+                    url="https://polymarket.com/event/fed-cut-march-2027",
+                ),
+                # Forbidden source MUST be ignored by consensus engine (Metaculus rule compliance)
+                MarketSignal(
+                    source="metaculus",
+                    market_id="mc_forbidden",
+                    question=matched_title,
+                    probability=0.05,
+                    similarity=1.0,
+                    volume_usd=999_999.0,
+                    liquidity=999_999.0,
+                ),
+            ],
+            base_rate=estimate_base_rate(
+                MetaculusQuestion(
+                    post_id=88, question_id=888, title=matched_title,
+                    question_type="binary", status="open", url="",
+                )
+            ),
+        )
+
+        # Zero-leakage test: Metaculus community_prediction must have ZERO effect on forecast output
+        q_none = MetaculusQuestion(
+            post_id=88, question_id=888, title=matched_title,
+            question_type="binary", status="open", url="", community_prediction=None,
+        )
+        q_high_cp = MetaculusQuestion(
+            post_id=88, question_id=888, title=matched_title,
+            question_type="binary", status="open", url="", community_prediction=0.99,
+        )
+        q_low_cp = MetaculusQuestion(
+            post_id=88, question_id=888, title=matched_title,
+            question_type="binary", status="open", url="", community_prediction=0.01,
+        )
+
+        fc_none = forecaster.forecast(q_none, ev)
+        fc_high = forecaster.forecast(q_high_cp, ev)
+        fc_low = forecaster.forecast(q_low_cp, ev)
+
+        self.assertEqual(fc_none.binary_probability, fc_high.binary_probability)
+        self.assertEqual(fc_none.binary_probability, fc_low.binary_probability)
+        self.assertEqual(fc_none.total_cost_usd, 0.0)
+        self.assertEqual(fc_none.mode, "statistical_fallback")
+        # Polymarket 80% consensus should pull forecast well above 46% macro base rate (not dragged by forbidden metaculus 5%)
+        self.assertGreater(fc_none.binary_probability, 0.65)
+        self.assertLessEqual(fc_none.binary_probability, 0.99)
+
+        # Verify transparent market title + odds citation in reasoning markdown
+        self.assertIn(matched_title, fc_none.reasoning_markdown)
+        self.assertIn("80.0%", fc_none.reasoning_markdown)
+        self.assertIn("POLYMARKET", fc_none.reasoning_markdown)
+
+        # Verify exclude_market_id strictly filters self-match in Manifold search (zero-leakage backtest guard)
+        client = ExternalMarketConsensusClient(cfg)
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = [
+            {
+                "id": "self_id",
+                "question": matched_title,
+                "probability": 0.91,
+                "totalLiquidity": 1000.0,
+                "volume": 5000.0,
+                "outcomeType": "BINARY",
+                "isResolved": False,
+            }
+        ]
+        with patch.object(client.session, "get", return_value=mock_resp):
+            sigs, st = client.fetch_manifold_signals(
+                question_text=matched_title,
+                query_terms=["Fed", "2027"],
+                exclude_market_id="self_id",
+            )
+        self.assertEqual(st, "ok")
+        self.assertEqual(sigs, [])
+
+    def test_optional_llm_env_hooks_default_zero_cost_and_activate_cleanly(self) -> None:
+        with patch.dict("os.environ", {"ENSEMBLE_MODELS": ""}, clear=False):
+            cfg_zero = BotConfig(
+                openai_api_key="",
+                anthropic_api_key="",
+                gemini_api_key="",
+                openrouter_api_key="",
+            )
+            self.assertFalse(cfg_zero.has_llm_credentials)
+            self.assertEqual(cfg_zero.configured_llm_specs(), [])
+
+            cfg_gemini = BotConfig(
+                openai_api_key="",
+                anthropic_api_key="",
+                gemini_api_key="test-gemini-key",
+                openrouter_api_key="",
+            )
+            self.assertTrue(cfg_gemini.has_llm_credentials)
+            self.assertEqual(cfg_gemini.configured_llm_specs(), [("gemini", cfg_gemini.gemini_model)])
+
+            cfg_multi = BotConfig(
+                openai_api_key="test-oa",
+                anthropic_api_key="test-an",
+                gemini_api_key="test-ge",
+                openrouter_api_key="",
+            )
+            providers = [p for p, _ in cfg_multi.configured_llm_specs()]
+            self.assertEqual(providers, ["openai", "anthropic", "gemini"])
 
 
 if __name__ == "__main__":

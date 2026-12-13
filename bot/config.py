@@ -137,6 +137,36 @@ class BotConfig:
     max_binary_prob: float = field(default_factory=lambda: float(os.getenv("MAX_BINARY_PROB", "0.99")))
     dirichlet_smoothing: float = 0.04
 
+    # External prediction market consensus parameters ($0 public APIs)
+    market_timeout_sec: float = field(
+        default_factory=lambda: min(6.0, max(1.0, float(os.getenv("MARKET_TIMEOUT_SEC", "5.5"))))
+    )
+    market_min_similarity: float = field(
+        default_factory=lambda: float(os.getenv("MARKET_MIN_SIMILARITY", "0.50"))
+    )
+    manifold_min_liquidity: float = field(
+        default_factory=lambda: float(os.getenv("MANIFOLD_MIN_LIQUIDITY", "200.0"))
+    )
+    polymarket_min_volume: float = field(
+        default_factory=lambda: float(os.getenv("POLYMARKET_MIN_VOLUME", "5000.0"))
+    )
+    kalshi_min_volume: float = field(
+        default_factory=lambda: float(os.getenv("KALSHI_MIN_VOLUME", "500.0"))
+    )
+    market_max_blend_weight: float = field(
+        default_factory=lambda: min(0.65, max(0.0, float(os.getenv("MARKET_MAX_BLEND_WEIGHT", "0.65"))))
+    )
+
+    # Optional LLM provider endpoints & model defaults (used ONLY if corresponding API key is set)
+    openai_base_url: str = field(
+        default_factory=lambda: os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    )
+    openai_model: str = field(default_factory=lambda: os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip())
+    anthropic_model: str = field(
+        default_factory=lambda: os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514").strip()
+    )
+    gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip())
+
     # Guardrails
     max_usd_per_run: float = field(default_factory=lambda: float(os.getenv("MAX_USD_PER_RUN", "2.00")))
     request_timeout_sec: float = 20.0
@@ -147,8 +177,22 @@ class BotConfig:
     ledger_path: Path = field(default_factory=lambda: LEDGER_PATH)
     user_agent: str = "FutureEvalQuantBot/1.0 (+https://www.metaculus.com/futureeval/)"
 
+    def _has_key_for_provider(self, provider: str) -> bool:
+        prov = provider.strip().lower()
+        return {
+            "openai": bool(self.openai_api_key),
+            "anthropic": bool(self.anthropic_api_key),
+            "gemini": bool(self.gemini_api_key),
+            "openrouter": bool(self.openrouter_api_key),
+        }.get(prov, False)
+
+    @property
+    def has_llm_credentials(self) -> bool:
+        """Return True iff at least one optional LLM provider is configured and ready."""
+        return bool(self.configured_llm_specs())
+
     def configured_llm_specs(self) -> List[tuple[str, str]]:
-        """Return enabled (provider, model_name) pairs from environment."""
+        """Return enabled (provider, model_name) pairs from environment ($0 default: empty list)."""
         override = os.getenv("ENSEMBLE_MODELS", "").strip()
         if override:
             specs: List[tuple[str, str]] = []
@@ -156,16 +200,19 @@ class BotConfig:
                 item = item.strip()
                 if ":" in item:
                     prov, mod = item.split(":", 1)
-                    specs.append((prov.strip().lower(), mod.strip()))
+                    prov_clean = prov.strip().lower()
+                    mod_clean = mod.strip()
+                    if mod_clean and self._has_key_for_provider(prov_clean):
+                        specs.append((prov_clean, mod_clean))
             return specs
 
         specs = []
         if self.openai_api_key:
-            specs.append(("openai", "gpt-4o-mini"))
+            specs.append(("openai", self.openai_model or "gpt-4o-mini"))
         if self.anthropic_api_key:
-            specs.append(("anthropic", "claude-3-5-sonnet-latest"))
+            specs.append(("anthropic", self.anthropic_model or "claude-sonnet-4-20250514"))
         if self.gemini_api_key:
-            specs.append(("gemini", "gemini-2.5-flash"))
+            specs.append(("gemini", self.gemini_model or "gemini-2.5-flash"))
         if self.openrouter_api_key and not specs:
             specs.append(("openrouter", "openai/gpt-4o-mini"))
         return specs

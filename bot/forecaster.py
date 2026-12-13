@@ -32,6 +32,7 @@ from .calibration import (
     standardize_metaculus_cdf,
 )
 from .config import BotConfig, MODEL_PRICING_PER_1M
+from .market_consensus import MarketConsensusResult, compute_market_consensus
 from .metaculus_client import MetaculusClient
 from .models import (
     ComponentEstimate,
@@ -86,7 +87,7 @@ class LLMProviderRouter:
         provider = provider.lower()
         if provider == "openai":
             return self._call_openai_compat(
-                url="https://api.openai.com/v1/chat/completions",
+                url=f"{self.config.openai_base_url}/chat/completions",
                 api_key=self.config.openai_api_key,
                 model=model,
                 system_prompt=system_prompt,
@@ -217,18 +218,21 @@ class StatisticalFallbackModel:
         "rejected", "unlikely", "fails", "failed", "drops", "slump", "postpones",
     )
 
+    def __init__(self, config: Optional[BotConfig] = None) -> None:
+        self.config = config or BotConfig()
+
     def forecast_binary(
         self,
         question: MetaculusQuestion,
         evidence: EvidenceBundle,
     ) -> List[ComponentEstimate]:
-        """Generate structured component estimates (base rate + market consensus + news signal)."""
-        components: List[ComponentEstimate] = []
+        """Generate structured component estimates (calibrated base-rate/news prior + external market consensus)."""
+        prior_components: List[ComponentEstimate] = []
 
         # 1. Structural base-rate component
         base_p = evidence.base_rate.prior_probability if evidence.base_rate else 0.42
         base_w = evidence.base_rate.confidence if evidence.base_rate else 0.25
-        components.append(
+        prior_components.append(
             ComponentEstimate(
                 provider="statistical",
                 model="domain_base_rate",
@@ -238,27 +242,16 @@ class StatisticalFallbackModel:
             )
         )
 
-        # 2. Live prediction-market calibration prior (highest weight when high similarity & volume)
-        mkt_p = evidence.market_consensus()
-        if mkt_p is not None and evidence.market_signals:
-            top_sim = evidence.market_signals[0].similarity
-            top_vol = max(s.volume_usd for s in evidence.market_signals)
-            mkt_w = min(2.2, 0.55 + 1.15 * top_sim + 0.08 * math.log1p(max(0.0, top_vol)))
-            components.append(
-                ComponentEstimate(
-                    provider="prediction_markets",
-                    model="market_consensus_prior",
-                    weight=round(mkt_w, 3),
-                    binary_prob=mkt_p,
-                    reasoning=(
-                        f"Weighted odds from {len(evidence.market_signals)} matched market(s); "
-                        f"top match [{evidence.market_signals[0].source}] sim={top_sim:.2f}, "
-                        f"p={evidence.market_signals[0].probability:.1%}."
-                    ),
-                )
-            )
+        # 2. High-precision liquidity-weighted log-odds consensus across external prediction markets
+        consensus: MarketConsensusResult = compute_market_consensus(
+            evidence.market_signals,
+            min_similarity=self.config.market_min_similarity,
+            max_blend_weight=self.config.market_max_blend_weight,
+            min_prob=self.config.min_binary_prob,
+            max_prob=self.config.max_binary_prob,
+        )
 
-        # 3. News headline sentiment / directional nudge (small, bounded log-odds shift)
+        # 3. News headline sentiment / directional nudge (small, bounded shift around prior)
         news_items = [c for c in evidence.context_snippets if c.source == "google_news_rss"]
         if news_items:
             pos_hits = 0
@@ -269,20 +262,49 @@ class StatisticalFallbackModel:
                 neg_hits += sum(1 for w in self.NEGATIVE_NEWS_CUES if w in low)
             net = pos_hits - neg_hits
             if net != 0:
-                anchor = mkt_p if mkt_p is not None else base_p
-                shift = max(-0.07, min(0.07, 0.025 * net))
+                anchor = consensus.probability if consensus.probability is not None else base_p
+                shift = max(-0.06, min(0.06, 0.02 * net))
                 news_p = clamp_probability(anchor + shift, 0.05, 0.95)
-                components.append(
+                prior_components.append(
                     ComponentEstimate(
                         provider="news_signal",
                         model="rss_headline_momentum",
-                        weight=0.22,
+                        weight=0.18,
                         binary_prob=news_p,
                         reasoning=f"Google News RSS directional cues (+{pos_hits}/-{neg_hits}) across {len(news_items)} recent headlines.",
                     )
                 )
 
-        return components
+        # Normalize prior block weights so external market consensus gets exact adaptive_weight (<= 0.65)
+        prior_sum = sum(c.weight for c in prior_components) or 1.0
+        if consensus.probability is not None and consensus.adaptive_weight > 0.0:
+            mkt_w = min(self.config.market_max_blend_weight, consensus.adaptive_weight)
+            prior_target = max(0.01, 1.0 - mkt_w)
+            for c in prior_components:
+                c.weight = round(c.weight / prior_sum * prior_target, 4)
+
+            top_sig = consensus.matched_signals[0]
+            cited_markets = "; ".join(
+                f"[{s.source.upper()}] '{s.question}' ({s.probability:.1%}, sim={s.similarity:.2f}, liq={s.liquidity:,.0f}, vol={s.volume_usd:,.0f})"
+                for s in consensus.matched_signals[:3]
+            )
+            mkt_comp = ComponentEstimate(
+                provider="prediction_markets",
+                model="external_market_consensus",
+                weight=round(mkt_w, 4),
+                binary_prob=consensus.probability,
+                reasoning=(
+                    f"Liquidity-weighted log-odds consensus ({consensus.probability:.1%}, adaptive_w={mkt_w:.2f}) "
+                    f"across {len(consensus.matched_signals)} matched external market(s) "
+                    f"[sources={','.join(consensus.sources_used)}, eff_liq={consensus.total_effective_liquidity:,.0f}, "
+                    f"top_sim={top_sig.similarity:.2f}]: {cited_markets}."
+                ),
+            )
+            return prior_components + [mkt_comp]
+
+        for c in prior_components:
+            c.weight = round(c.weight / prior_sum, 4)
+        return prior_components
 
     def _extract_numeric_anchors(
         self,
@@ -413,7 +435,7 @@ class EnsembleForecaster:
     def __init__(self, config: Optional[BotConfig] = None) -> None:
         self.config = config or BotConfig()
         self.llm_router = LLMProviderRouter(self.config)
-        self.fallback = StatisticalFallbackModel()
+        self.fallback = StatisticalFallbackModel(self.config)
         self.run_spend_usd: float = 0.0
 
     def _can_spend(self, estimated_next_usd: float = 0.03) -> bool:
@@ -668,9 +690,31 @@ class EnsembleForecaster:
             lines.append(f"- **{c.provider}/{c.model}** (w={c.weight:.2f}, est={val_str}): {c.reasoning}")
 
         if evidence.market_signals:
-            lines.append("\n#### Prediction Market Priors")
-            for m in evidence.market_signals[:3]:
-                lines.append(f"- [{m.source.upper()}] {m.probability:.1%} (sim={m.similarity:.2f}, vol={m.volume_usd:.0f}): {m.question}")
+            cons = compute_market_consensus(evidence.market_signals)
+            lines.append("\n#### External Prediction Market Consensus")
+            if cons.probability is not None:
+                lines.append(
+                    f"- **Consensus Odds (Yes):** **{cons.probability:.1%}** "
+                    f"(liquidity-weighted log-odds, adaptive weight=`{cons.adaptive_weight:.2f}`, "
+                    f"sources=`{', '.join(cons.sources_used)}`, eff_liquidity=`{cons.total_effective_liquidity:,.0f}`)"
+                )
+                for m in cons.matched_signals[:5]:
+                    title_disp = f"[{m.question}]({m.url})" if m.url else m.question
+                    lines.append(
+                        f"- **[{m.source.upper()}]** {m.probability:.1%} Yes "
+                        f"(sim={m.similarity:.2f}, liq={m.liquidity:,.0f}, vol={m.volume_usd:,.0f}): {title_disp}"
+                    )
+            else:
+                for m in evidence.market_signals[:3]:
+                    title_disp = f"[{m.question}]({m.url})" if m.url else m.question
+                    lines.append(
+                        f"- **[{m.source.upper()}]** {m.probability:.1%} Yes "
+                        f"(sim={m.similarity:.2f}, liq={m.liquidity:,.0f}, vol={m.volume_usd:,.0f}): {title_disp}"
+                    )
+            lines.append(
+                "- *Compliance note: external independent prediction markets only (Polymarket/Manifold/Kalshi); "
+                "Metaculus community predictions are never scraped or copied.*"
+            )
 
         if evidence.context_snippets:
             lines.append("\n#### Recent Context Sources")

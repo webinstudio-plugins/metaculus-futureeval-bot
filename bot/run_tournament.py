@@ -115,8 +115,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     evidence_engine = EvidenceEngine(config)
     forecaster = EnsembleForecaster(config)
 
+    llm_specs = [] if args.statistical_only else config.configured_llm_specs()
+    if llm_specs:
+        logger.info(
+            "Forecaster mode: LLM ensemble (%s) + external market consensus (max_w=%.2f, budget=$%.2f)",
+            ", ".join(f"{p}:{m}" for p, m in llm_specs),
+            config.market_max_blend_weight,
+            config.max_usd_per_run,
+        )
+    else:
+        logger.info(
+            "Forecaster mode: $0 external market consensus (Polymarket/Manifold/Kalshi, max_w=%.2f) + statistical calibration",
+            config.market_max_blend_weight,
+        )
+
     summary = {
         "mode": "LIVE" if is_live else "DRY-RUN",
+        "llm_providers": [p for p, _ in llm_specs],
         "tournaments": tournaments,
         "processed": 0,
         "submitted": 0,
@@ -171,13 +186,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     val_disp = f"CDF({len(forecast.continuous_cdf)}pts, tail0={forecast.continuous_cdf[0]:.4f}, tail1={forecast.continuous_cdf[-1]:.4f})"
                 else:
                     val_disp = f"MC({len(forecast.mc_probabilities or {})} opts)"
+                mkt_cons = evidence.market_consensus(min_similarity=config.market_min_similarity)
+                mkt_disp = f"mkt={mkt_cons:.1%}" if mkt_cons is not None else "mkt=none"
                 logger.info(
-                    "[%s] post=%s q=%s (%s) -> %s | markets=%d news=%d",
+                    "[%s] post=%s q=%s (%s) -> %s | %s (n=%d) news=%d",
                     summary["mode"],
                     q.post_id,
                     q.question_id,
                     q.question_type,
                     val_disp,
+                    mkt_disp,
                     len(evidence.market_signals),
                     len(evidence.context_snippets),
                 )

@@ -1060,5 +1060,244 @@ class TestPreFlightUpgrades(unittest.TestCase):
         self.assertIn("kalshi_mc", fc.reasoning_markdown)
 
 
+class TestAccuracyV2AndLiveBugFixes(unittest.TestCase):
+    """Regression tests for live MiniBench duplicate-skip fix, fat-tailed Student-t CDFs, and v2 signals."""
+
+    def test_single_post_duplicate_skip_uses_bulk_forecaster_id_and_hydrates_unforecasted(self) -> None:
+        client = MetaculusClient(BotConfig(metaculus_token="dummy-test-token"))
+        # Realistic 2026 Metaculus /api/posts/ list response: description populated, my_forecasts omitted!
+        list_posts = [
+            {
+                "id": 47098,
+                "slug": "msp-snow",
+                "title": "MSP White Christmas?",
+                "status": "open",
+                "question": {
+                    "id": 47349,
+                    "title": "MSP White Christmas?",
+                    "type": "binary",
+                    "status": "open",
+                    "description": "Already populated in list view!",
+                    "resolution_criteria": "NOAA station MSP.",
+                    "scheduled_close_time": "2099-01-01T00:00:00Z",
+                },
+            },
+            {
+                "id": 47103,
+                "slug": "missoula-snow",
+                "title": "Missoula White Christmas?",
+                "status": "open",
+                "question": {
+                    "id": 47354,
+                    "title": "Missoula White Christmas?",
+                    "type": "binary",
+                    "status": "open",
+                    "description": "Already populated in list view!",
+                    "resolution_criteria": "NOAA station KMSO.",
+                    "scheduled_close_time": "2099-01-01T00:00:00Z",
+                },
+            },
+        ]
+        detail_47103 = {
+            "id": 47103,
+            "slug": "missoula-snow",
+            "title": "Missoula White Christmas?",
+            "status": "open",
+            "question": {
+                "id": 47354,
+                "title": "Missoula White Christmas?",
+                "type": "binary",
+                "status": "open",
+                "description": "Already populated in list view!",
+                "resolution_criteria": "NOAA station KMSO.",
+                "scheduled_close_time": "2099-01-01T00:00:00Z",
+                "my_forecasts": {"latest": None, "history": []},
+            },
+        }
+        with patch.object(client, "fetch_posts", return_value=list_posts), patch.object(
+            client, "fetch_forecasted_post_ids", return_value={47098}
+        ), patch.object(client, "fetch_post_detail", return_value=detail_47103) as mock_detail:
+            qs = client.fetch_open_questions(
+                tournament=33228,
+                hydrate_details=True,
+                skip_hydrate_if_forecasted=True,
+            )
+
+        by_qid = {q.question_id: q for q in qs}
+        # Post 47098 (q=47349) MUST be skipped via bulk forecaster_id with ZERO detail GET!
+        self.assertTrue(by_qid[47349].already_forecasted)
+        # Post 47103 (q=47354) was not in bulk set -> hydrated once to verify my_forecasts!
+        self.assertFalse(by_qid[47354].already_forecasted)
+        mock_detail.assert_called_once_with(47103)
+
+    def test_group_question_inherits_non_empty_group_description(self) -> None:
+        group_post = {
+            "id": 46010,
+            "slug": "hy-oas",
+            "title": "ICE BofA HY OAS",
+            "status": "open",
+            "group_of_questions": {
+                "description": "Group-level background text.",
+                "resolution_criteria": "Resolves via FRED BAMLH0A0HYM2.",
+                "fine_print": "Fine print here.",
+                "questions": [
+                    {
+                        "id": 47222,
+                        "title": "ICE BofA HY OAS",
+                        "label": "Dec 21 - Jan 1",
+                        "type": "numeric",
+                        "status": "open",
+                        "description": "",  # Empty string in list view must NOT block group inheritance!
+                        "resolution_criteria": "",
+                        "scheduled_close_time": "2099-01-01T00:00:00Z",
+                        "my_forecasts": {"latest": {"forecast_values": [0.01, 0.5, 0.99]}},
+                    }
+                ],
+            },
+        }
+        qs = MetaculusClient.parse_post_to_questions(group_post, tournament_slug="market-pulse-26q4")
+        self.assertEqual(len(qs), 1)
+        self.assertEqual(qs[0].description, "Group-level background text.")
+        self.assertEqual(qs[0].resolution_criteria, "Resolves via FRED BAMLH0A0HYM2.")
+        self.assertTrue(qs[0].already_forecasted)
+
+    def test_fat_tailed_student_t_cdf_protects_open_tails_and_avoids_blowups(self) -> None:
+        from bot.calibration import continuous_cdf_log_score
+
+        scaling = QuestionScaling(
+            range_min=0.0,
+            range_max=100.0,
+            open_lower_bound=True,
+            open_upper_bound=True,
+            inbound_outcome_count=200,
+        )
+        # Moderately confident quantiles centered at 50
+        cdf = build_cdf_from_quantiles({0.10: 35.0, 0.25: 43.0, 0.50: 50.0, 0.75: 57.0, 0.90: 65.0}, scaling)
+        ok, errs = validate_metaculus_cdf(cdf, scaling)
+        self.assertTrue(ok, errs)
+        # Open bounds must preserve healthy tail protection (>= 0.5%)
+        self.assertGreaterEqual(cdf[0], 0.005)
+        self.assertLessEqual(cdf[-1], 0.995)
+        # Even at a 3.5-sigma surprise (x=92), fat-tailed Student-t + 3.5% safety floor avoids catastrophic <-3.5 loss
+        surprise_score = continuous_cdf_log_score(cdf, scaling, 92.0)
+        self.assertGreater(surprise_score, -3.2)
+
+    def test_denominator_stripping_and_cumulative_monotonic_floor(self) -> None:
+        forecaster = EnsembleForecaster(BotConfig())
+        # 1. "9 regions" denominator must NOT pull median near 9!
+        q_reg = MetaculusQuestion(
+            post_id=46904,
+            question_id=47162,
+            title="How many regions in England will have Cold-Health Alerts on December 28, 2026?",
+            question_type="discrete",
+            status="open",
+            url="",
+            description="UKHSA issues alerts across England's 9 regions. Out of these 9 regions, alerts depend on weather.",
+            scaling=QuestionScaling(
+                range_min=-0.5, range_max=9.5, open_lower_bound=False, open_upper_bound=False, inbound_outcome_count=10
+            ),
+        )
+        fc_reg = forecaster.forecast(q_reg, EvidenceBundle(question_id=47162, query_terms=[]), force_statistical=True)
+        xaxis_reg = compute_cdf_xaxis(q_reg.scaling)
+        med_reg = float(np.interp(0.50, fc_reg.continuous_cdf, xaxis_reg))
+        self.assertTrue(3.0 <= med_reg <= 6.0, f"Denominator '9 regions' distorted median to {med_reg}")
+
+        # 2. Cumulative outbreak cases currently at 14,100 must NOT pull median below 14,100!
+        q_cum = MetaculusQuestion(
+            post_id=47102,
+            question_id=47353,
+            title="How many cumulative confirmed Bundibugyo Ebola cases will the DRC report on Dec 23, 2026?",
+            question_type="numeric",
+            status="open",
+            url="",
+            unit="cases",
+            description="As of December 12, 2026, cumulative cases stood at 14,100 (up from 13,950 earlier).",
+            scaling=QuestionScaling(
+                range_min=13600.0, range_max=14800.0, open_lower_bound=True, open_upper_bound=True, inbound_outcome_count=200
+            ),
+        )
+        fc_cum = forecaster.forecast(q_cum, EvidenceBundle(question_id=47353, query_terms=[]), force_statistical=True)
+        xaxis_cum = compute_cdf_xaxis(q_cum.scaling)
+        med_cum = float(np.interp(0.50, fc_cum.continuous_cdf, xaxis_cum))
+        self.assertGreaterEqual(med_cum, 14090.0)
+
+    def test_signal_aware_extremizing_does_not_oversharpen_weak_base_rate(self) -> None:
+        forecaster = EnsembleForecaster(BotConfig(extremize_alpha=1.25))
+        q = MetaculusQuestion(
+            post_id=901,
+            question_id=9001,
+            title="Will an unscheduled regional outage occur tomorrow?",
+            question_type="binary",
+            status="open",
+            url="",
+        )
+        base = estimate_base_rate(q)
+        ev_weak = EvidenceBundle(question_id=9001, query_terms=[], base_rate=base)
+        fc_weak = forecaster.forecast(q, ev_weak, force_statistical=True)
+        # Without informative external market/quant/LLM signal, must NOT extremize away from base rate!
+        self.assertAlmostEqual(fc_weak.binary_probability, base.prior_probability, places=4)
+
+    def test_holiday_aware_trading_days_moderna_and_polymarket_mc(self) -> None:
+        from bot.financial_signals import _parse_period_window_trading_days
+
+        q_mp = MetaculusQuestion(
+            post_id=1,
+            question_id=1,
+            title="How much will Nvidia's stock price returns exceed Apple's in Q4 2026? (Dec 21 - Jan 1)",
+            question_type="numeric",
+            status="open",
+            url="",
+        )
+        # Dec 21..Jan 1 2026/2027 has 10 weekdays minus Dec 25 & Jan 1 holidays = 8 trading sessions!
+        td = _parse_period_window_trading_days(q_mp, now_utc=datetime(2026, 12, 15, tzinfo=timezone.utc))
+        self.assertEqual(td, 8)
+
+        # Moderna stock question must resolve to MRNA
+        fclient = FinancialSignalClient(BotConfig())
+        assets = fclient.detect_assets("What will Moderna's closing stock price be on December 31, 2026?")
+        self.assertTrue(any(a.symbol == "MRNA" for a in assets))
+
+        # Polymarket multi-outcome event matching
+        mclient = ExternalMarketConsensusClient(BotConfig(polymarket_min_volume=5000.0))
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "events": [
+                {
+                    "id": "ev_pres",
+                    "slug": "2028-us-presidential-election-winner",
+                    "title": "Which party will win the 2028 US presidential election?",
+                    "closed": False,
+                    "endDate": "2028-11-08T00:00:00Z",
+                    "markets": [
+                        {
+                            "groupItemTitle": "Democratic Party",
+                            "outcomes": '["Yes", "No"]',
+                            "outcomePrices": '["0.54", "0.46"]',
+                            "volumeNum": 250000,
+                            "closed": False,
+                        },
+                        {
+                            "groupItemTitle": "Republican Party",
+                            "outcomes": '["Yes", "No"]',
+                            "outcomePrices": '["0.44", "0.56"]',
+                            "volumeNum": 240000,
+                            "closed": False,
+                        },
+                    ],
+                }
+            ]
+        }
+        with patch.object(mclient.session, "get", return_value=mock_resp):
+            mc_probs, src = mclient.fetch_polymarket_mc_consensus(
+                "Which party's nominee will win the 2028 US presidential election?",
+                ["Democratic Party", "Republican Party", "Other"],
+                ["party", "presidential", "election", "2028"],
+            )
+        self.assertIsNotNone(mc_probs)
+        self.assertIn("polymarket_mc", src)
+        self.assertGreater(mc_probs["Democratic Party"], mc_probs["Republican Party"])
+
+
 if __name__ == "__main__":
     unittest.main()

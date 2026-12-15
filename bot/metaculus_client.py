@@ -43,6 +43,8 @@ class MetaculusClient:
         self.session = requests.Session()
         self.session.headers.update(self._build_headers(include_auth=True))
         self._last_request_ts = 0.0
+        self._my_user_id: Optional[int] = None
+        self._user_id_checked: bool = False
 
     def _build_headers(self, include_auth: bool = True) -> Dict[str, str]:
         headers = {
@@ -280,8 +282,50 @@ class MetaculusClient:
         }
 
     def fetch_post_detail(self, post_id: int) -> Dict[str, Any]:
-        """Fetch full post JSON including description, resolution_criteria, and fine_print."""
+        """Fetch full post JSON including description, resolution_criteria, fine_print, and my_forecasts."""
         return self._request_with_retry("GET", f"/posts/{post_id}/")
+
+    def fetch_my_user_id(self) -> Optional[int]:
+        """Fetch and cache the authenticated bot's Metaculus user ID (returns None if unauthenticated)."""
+        if not self.config.metaculus_token:
+            return None
+        if self._user_id_checked:
+            return self._my_user_id
+        self._user_id_checked = True
+        try:
+            data = self._request_with_retry("GET", "/users/me/", require_auth=True)
+            uid = data.get("id") if isinstance(data, dict) else None
+            if uid is not None:
+                self._my_user_id = int(uid)
+        except Exception as exc:
+            logger.debug("Could not resolve authenticated user ID via /users/me/: %s", exc)
+            self._my_user_id = None
+        return self._my_user_id
+
+    def fetch_forecasted_post_ids(
+        self,
+        tournament: Optional[str | int] = None,
+        statuses: str = "open",
+        limit: int = 100,
+    ) -> Optional[set[int]]:
+        """Return post IDs in a tournament already forecasted by the authenticated bot via 1 bulk GET."""
+        uid = self.fetch_my_user_id()
+        if uid is None:
+            return None
+        try:
+            params: Dict[str, Any] = {
+                "statuses": statuses,
+                "forecaster_id": uid,
+                "limit": min(100, max(1, limit)),
+            }
+            if tournament is not None:
+                params["tournaments"] = str(tournament)
+            data = self._request_with_retry("GET", "/posts/", params=params, require_auth=True)
+            results = data.get("results", []) if isinstance(data, dict) else []
+            return {int(p["id"]) for p in results if isinstance(p, dict) and p.get("id") is not None}
+        except Exception as exc:
+            logger.debug("Bulk forecaster_id lookup failed for tournament=%s: %s", tournament, exc)
+            return None
 
     def fetch_posts(
         self,
@@ -345,9 +389,12 @@ class MetaculusClient:
             group_fp = group.get("fine_print") or ""
             for subq in group.get("questions") or []:
                 merged = dict(subq)
-                merged.setdefault("description", group_desc)
-                merged.setdefault("resolution_criteria", group_rc)
-                merged.setdefault("fine_print", group_fp)
+                if not merged.get("description"):
+                    merged["description"] = group_desc
+                if not merged.get("resolution_criteria"):
+                    merged["resolution_criteria"] = group_rc
+                if not merged.get("fine_print"):
+                    merged["fine_print"] = group_fp
                 raw_questions.append(merged)
 
         parsed: List[MetaculusQuestion] = []
@@ -405,8 +452,11 @@ class MetaculusClient:
                     except (TypeError, ValueError):
                         pass
 
-            my_forecasts = (q.get("my_forecasts") or {}).get("latest")
-            already_forecasted = my_forecasts is not None
+            mf_raw = q.get("my_forecasts") or post.get("my_forecasts") or {}
+            already_forecasted = bool(
+                isinstance(mf_raw, dict)
+                and (mf_raw.get("latest") is not None or bool(mf_raw.get("history")))
+            )
 
             label = q.get("label") or ""
             q_title = str(q.get("title") or post_title).strip()
@@ -440,6 +490,21 @@ class MetaculusClient:
             )
         return parsed
 
+    @staticmethod
+    def _post_has_my_forecasts_field(post: Dict[str, Any]) -> bool:
+        """Return True iff the raw post payload explicitly includes a `my_forecasts` field."""
+        if "my_forecasts" in post:
+            return True
+        q = post.get("question")
+        if isinstance(q, dict) and "my_forecasts" in q:
+            return True
+        grp = post.get("group_of_questions")
+        if isinstance(grp, dict):
+            subqs = grp.get("questions") or []
+            if subqs and all(isinstance(sq, dict) and "my_forecasts" in sq for sq in subqs):
+                return True
+        return False
+
     def fetch_open_questions(
         self,
         tournament: Optional[str | int] = None,
@@ -450,9 +515,13 @@ class MetaculusClient:
     ) -> List[MetaculusQuestion]:
         """Fetch open forecastable questions for a tournament (or site-wide if tournament=None).
 
-        When `skip_hydrate_if_forecasted=True`, avoids redundant per-post `GET /posts/{id}/`
-        hydration calls for posts whose questions have already been forecasted by this bot,
-        eliminating unnecessary API traffic and HTTP 429 rate-limit triggers.
+        Eliminates BOTH duplicate submissions and HTTP 429 hydration storms:
+        1. If `/api/posts/` list view omits `my_forecasts` (standard on 2026 Metaculus API), uses a
+           single bulk `forecaster_id` query to detect already-forecasted single-question posts in O(1)
+           without per-post `GET /posts/{id}/` calls.
+        2. Hydrates `GET /posts/{id}/` whenever `my_forecasts` is still unknown on an authenticated run
+           (e.g. group posts where a new subquestion opened, or fallback if bulk lookup fails) so
+           `already_forecasted` is 100% authoritative before forecasting.
         """
         posts = self.fetch_posts(
             tournament=tournament,
@@ -461,6 +530,21 @@ class MetaculusClient:
             order_by="-open_time",
         )
         slug_str = str(tournament) if tournament is not None else None
+
+        # Only run 1 bulk forecaster_id lookup when authenticated and list view omitted my_forecasts
+        forecasted_post_ids: Optional[set[int]] = None
+        if (
+            self.config.metaculus_token
+            and skip_hydrate_if_forecasted
+            and posts
+            and any(not self._post_has_my_forecasts_field(p) for p in posts)
+        ):
+            forecasted_post_ids = self.fetch_forecasted_post_ids(
+                tournament=tournament,
+                statuses="open",
+                limit=max(50, limit),
+            )
+
         questions: List[MetaculusQuestion] = []
         for post in posts:
             qs = self.parse_post_to_questions(
@@ -468,16 +552,31 @@ class MetaculusClient:
                 tournament_slug=slug_str,
                 include_group_questions=include_group_questions,
             )
+            if not qs:
+                continue
+
+            post_id = int(post["id"])
+            is_single_post = bool(post.get("question")) and not bool(post.get("group_of_questions"))
+            has_mf = self._post_has_my_forecasts_field(post)
+
+            # Fast O(1) skip for already-forecasted single-question posts (zero detail GETs!)
+            if is_single_post and forecasted_post_ids is not None and post_id in forecasted_post_ids:
+                for q in qs:
+                    q.already_forecasted = True
+                has_mf = True
+
+            missing_text = not qs[0].description and not qs[0].resolution_criteria
+            missing_auth_status = bool(self.config.metaculus_token) and not has_mf
+            any_unforecasted = any(not q.already_forecasted for q in qs)
+
             needs_hydration = (
                 hydrate_details
-                and bool(qs)
-                and not qs[0].description
-                and not qs[0].resolution_criteria
-                and (not skip_hydrate_if_forecasted or any(not q.already_forecasted for q in qs))
+                and (missing_text or missing_auth_status)
+                and (not skip_hydrate_if_forecasted or any_unforecasted)
             )
             if needs_hydration:
                 try:
-                    full_post = self.fetch_post_detail(int(post["id"]))
+                    full_post = self.fetch_post_detail(post_id)
                     qs = self.parse_post_to_questions(
                         full_post,
                         tournament_slug=slug_str,

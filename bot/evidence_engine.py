@@ -592,13 +592,20 @@ class EvidenceEngine:
             bundle.source_status["kalshi"] = kalshi_st
             bundle.source_status["manifold"] = mani_st
 
-            # Multiple-choice external prediction market matching (Kalshi multi-outcome + Manifold MC)
+            # Multiple-choice external prediction market matching (Kalshi MC -> Polymarket MC -> Manifold MC)
             if question.question_type == "multiple_choice" and question.options:
                 mc_probs, mc_src = self.search_kalshi_mc(
                     question.title,
                     question.options,
                     target_resolve_time=target_resolve,
                 )
+                if mc_probs is None:
+                    mc_probs, mc_src = self.market_client.fetch_polymarket_mc_consensus(
+                        question.title,
+                        question.options,
+                        terms,
+                        target_resolve_time=target_resolve,
+                    )
                 if mc_probs is None:
                     mc_probs, mc_src = self.market_client.fetch_manifold_mc_consensus(
                         question.title,

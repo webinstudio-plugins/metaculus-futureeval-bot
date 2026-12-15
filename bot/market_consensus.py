@@ -441,7 +441,7 @@ def evaluate_market_match(
     else:
         entity_score = 0.25 * jaccard
 
-    raw_score = 0.45 * jaccard + 0.30 * overlap_coef + 0.25 * entity_score
+    raw_score = 0.35 * jaccard + 0.35 * overlap_coef + 0.30 * entity_score
 
     years_a = extract_years(target_question)
     years_b = extract_years(candidate_question)
@@ -560,7 +560,9 @@ def evaluate_market_match(
         )
 
     final_score = round(max(0.0, min(1.0, raw_score)), 4)
-    if jaccard < min_jaccard or final_score < min_similarity:
+    # Allow slightly lower Jaccard when a concise external contract is a high-overlap entity subset of a verbose Metaculus title
+    eff_min_jaccard = 0.16 if (overlap_coef >= 0.65 and entity_score >= 0.60) else min_jaccard
+    if jaccard < eff_min_jaccard or final_score < min_similarity:
         return MatchEvaluation(
             score=final_score,
             is_match=False,
@@ -781,7 +783,7 @@ class ExternalMarketConsensusClient:
         self._polymarket_unavailable: bool = False
         self._polymarket_search_disabled: bool = False
 
-    def _load_polymarket_catalog(self, limit: int = 200) -> List[Dict[str, Any]]:
+    def _load_polymarket_catalog(self, limit: int = 300) -> List[Dict[str, Any]]:
         """Fetch top active Polymarket binary markets by volume (cached once per run)."""
         if self._polymarket_unavailable:
             return []
@@ -861,7 +863,7 @@ class ExternalMarketConsensusClient:
         target_resolve_time: Optional[Any] = None,
     ) -> Tuple[List[MarketSignal], str]:
         """Query Polymarket Gamma API and return strictly matched high-volume binary signals."""
-        catalog = self._load_polymarket_catalog(limit=200)
+        catalog = self._load_polymarket_catalog(limit=300)
         if self._polymarket_unavailable:
             return [], "unavailable_network"
 
@@ -922,14 +924,23 @@ class ExternalMarketConsensusClient:
 
         scored = score_markets(candidates)
 
-        # If catalog lacked a near-exact match, try public-search with query keywords
-        if query_terms and (not scored or scored[0].similarity < 0.72):
-            search_queries = [" ".join(query_terms[:4]).strip()]
-            if len(query_terms) >= 2:
-                short_q = " ".join(query_terms[:2]).strip()
-                if short_q and short_q not in search_queries:
-                    search_queries.append(short_q)
-            for term in search_queries:
+        # If catalog lacked a near-exact match, try public-search with entity-focused & keyword queries
+        if (query_terms or question_text) and (not scored or scored[0].similarity < 0.72):
+            search_queries: List[str] = []
+            if query_terms:
+                q_full = " ".join(query_terms[:4]).strip()
+                if q_full:
+                    search_queries.append(q_full)
+                if len(query_terms) >= 2:
+                    short_q = " ".join(query_terms[:2]).strip()
+                    if short_q and short_q not in search_queries:
+                        search_queries.append(short_q)
+            ents = sorted(extract_named_entities(question_text))
+            if ents:
+                ent_q = " ".join(ents[:2]).strip()
+                if ent_q and ent_q.lower() not in {s.lower() for s in search_queries}:
+                    search_queries.append(ent_q)
+            for term in search_queries[:3]:
                 extra = []
                 for m in self._search_polymarket_events(term):
                     mid = str(m.get("id") or m.get("conditionId") or "")
@@ -947,6 +958,87 @@ class ExternalMarketConsensusClient:
         )
         return scored[:top_k], "ok"
 
+    def fetch_polymarket_mc_consensus(
+        self,
+        question_text: str,
+        options: Sequence[str],
+        query_terms: Sequence[str],
+        target_resolve_time: Optional[Any] = None,
+    ) -> Tuple[Optional[Dict[str, float]], str]:
+        """Match a multi-market Polymarket Gamma event onto Metaculus multiple-choice options."""
+        if not options or len(options) < 2:
+            return None, "no_options"
+        if self._polymarket_unavailable or self._polymarket_search_disabled:
+            return None, "unavailable_network"
+        term = " ".join(query_terms[:3]).strip()
+        if not term:
+            return None, "empty_query"
+        try:
+            resp = self.session.get(
+                POLYMARKET_SEARCH_URL,
+                params={"q": term},
+                timeout=self.timeout_sec,
+            )
+            if resp.status_code == 404:
+                self._polymarket_search_disabled = True
+                return None, "search_disabled"
+            if resp.status_code != 200:
+                return None, f"http_{resp.status_code}"
+            payload = resp.json()
+        except Exception as exc:
+            return None, f"err:{type(exc).__name__}"
+
+        events = payload.get("events") if isinstance(payload, dict) else []
+        if not isinstance(events, list) or not events:
+            return None, "no_match"
+
+        best: Optional[Tuple[float, float, Dict[str, Any]]] = None
+        for ev in events:
+            if not isinstance(ev, dict) or bool(ev.get("closed", False)):
+                continue
+            ev_markets = ev.get("markets") or []
+            if len(ev_markets) < 2:
+                continue
+            ev_title = str(ev.get("title") or "").strip()
+            if not ev_title:
+                continue
+            match = evaluate_market_match(
+                question_text,
+                ev_title,
+                min_similarity=self.config.market_min_similarity,
+                target_resolve_time=target_resolve_time,
+                candidate_end_time=ev.get("endDate"),
+            )
+            if not match.is_match:
+                continue
+            total_vol = sum(float(m.get("volumeNum") or m.get("volume") or 0.0) for m in ev_markets if isinstance(m, dict))
+            if total_vol < self.config.polymarket_min_volume:
+                continue
+            cand = (match.score, total_vol, ev)
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+
+        if best is None:
+            return None, "no_match"
+
+        score, total_vol, ev = best
+        ext_map: Dict[str, float] = {}
+        for m in ev.get("markets") or []:
+            if not isinstance(m, dict) or bool(m.get("closed", False)):
+                continue
+            prob = _extract_polymarket_yes_prob(m)
+            if prob is None:
+                continue
+            label = str(m.get("groupItemTitle") or m.get("question") or "").strip()
+            if label:
+                ext_map[label] = prob
+
+        mapped = map_external_options_to_metaculus(ext_map, options)
+        if not mapped:
+            return None, "options_unaligned"
+        slug = str(ev.get("slug") or ev.get("id") or "")
+        return mapped, f"polymarket_mc(event={slug},sim={score:.2f},vol={total_vol:.0f})"
+
     def fetch_manifold_signals(
         self,
         question_text: str,
@@ -956,99 +1048,120 @@ class ExternalMarketConsensusClient:
         open_only: bool = True,
         target_resolve_time: Optional[Any] = None,
     ) -> Tuple[List[MarketSignal], str]:
-        """Query Manifold Markets public API and return strictly matched liquid binary signals."""
-        term = " ".join(query_terms[:4]).strip()
-        if not term:
+        """Query Manifold Markets public API (relevance-first + concise entity fallback) for liquid binary signals."""
+        term_primary = " ".join(query_terms[:4]).strip()
+        if not term_primary:
             return [], "empty_query"
 
-        params: Dict[str, Any] = {
-            "term": term,
-            "sort": "liquidity",
-            "limit": 10,
-            "contractType": "BINARY",
-        }
-        if open_only:
-            params["filter"] = "open"
-
-        try:
-            resp = self.session.get(
-                MANIFOLD_SEARCH_URL,
-                params=params,
-                timeout=self.timeout_sec,
-            )
-            if resp.status_code != 200:
-                return [], f"http_{resp.status_code}"
-            markets = resp.json()
-            if not isinstance(markets, list):
-                return [], "invalid_payload"
-        except requests.Timeout:
-            logger.info("Manifold API timed out (>%.1fs); returning empty matches.", self.timeout_sec)
-            return [], "timeout"
-        except Exception as exc:
-            return [], f"err:{type(exc).__name__}"
+        search_terms: List[str] = [term_primary]
+        if len(query_terms) >= 3:
+            term_short = " ".join(query_terms[:2]).strip()
+            if term_short and term_short.lower() != term_primary.lower():
+                search_terms.append(term_short)
 
         scored: List[MarketSignal] = []
-        for m in markets:
-            if not isinstance(m, dict):
-                continue
-            mid = str(m.get("id") or "")
-            if exclude_market_id and mid == exclude_market_id:
-                continue
-            if open_only and bool(m.get("isResolved", False)):
-                continue
-            outcome_type = str(m.get("outcomeType") or "BINARY").upper()
-            if outcome_type != "BINARY":
-                continue
+        seen_ids: Set[str] = set()
+        last_status = "ok"
 
-            liquidity = float(m.get("totalLiquidity") or 0.0)
-            if liquidity < self.config.manifold_min_liquidity:
-                continue
+        for idx, term in enumerate(search_terms):
+            if idx > 0 and scored:
+                break
+            params: Dict[str, Any] = {
+                "term": term,
+                "sort": "score",
+                "limit": 15,
+                "contractType": "BINARY",
+            }
+            if open_only:
+                params["filter"] = "open"
 
-            q_text = str(m.get("question") or "").strip()
-            prob = m.get("probability")
-            if not q_text or prob is None:
-                continue
             try:
-                p_val = float(prob)
-            except (TypeError, ValueError):
-                continue
-            if math.isnan(p_val) or math.isinf(p_val) or not (0.0 <= p_val <= 1.0):
-                continue
-
-            ev = evaluate_market_match(
-                question_text,
-                q_text,
-                min_similarity=self.config.market_min_similarity,
-                target_resolve_time=target_resolve_time,
-                candidate_end_time=m.get("closeTime"),
-            )
-            if not ev.is_match:
-                continue
-
-            scored.append(
-                MarketSignal(
-                    source="manifold",
-                    market_id=mid,
-                    question=q_text,
-                    probability=p_val,
-                    similarity=ev.score,
-                    volume_usd=float(m.get("volume") or 0.0),
-                    liquidity=liquidity,
-                    url=str(m.get("url") or ""),
-                    is_closed=bool(m.get("isResolved", False)),
-                    metadata={
-                        "token_jaccard": ev.token_jaccard,
-                        "entity_score": ev.entity_score,
-                        "shared_entities": list(ev.shared_entities),
-                    },
+                resp = self.session.get(
+                    MANIFOLD_SEARCH_URL,
+                    params=params,
+                    timeout=self.timeout_sec,
                 )
-            )
+                if resp.status_code != 200:
+                    last_status = f"http_{resp.status_code}"
+                    if idx == 0:
+                        return [], last_status
+                    break
+                markets = resp.json()
+                if not isinstance(markets, list):
+                    last_status = "invalid_payload"
+                    if idx == 0:
+                        return [], last_status
+                    break
+            except requests.Timeout:
+                logger.info("Manifold API timed out (>%.1fs); returning empty matches.", self.timeout_sec)
+                return [], "timeout"
+            except Exception as exc:
+                return [], f"err:{type(exc).__name__}"
+
+            for m in markets:
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("id") or "")
+                if not mid or mid in seen_ids:
+                    continue
+                if exclude_market_id and mid == exclude_market_id:
+                    continue
+                if open_only and bool(m.get("isResolved", False)):
+                    continue
+                outcome_type = str(m.get("outcomeType") or "BINARY").upper()
+                if outcome_type != "BINARY":
+                    continue
+
+                liquidity = float(m.get("totalLiquidity") or 0.0)
+                if liquidity < self.config.manifold_min_liquidity:
+                    continue
+
+                q_text = str(m.get("question") or "").strip()
+                prob = m.get("probability")
+                if not q_text or prob is None:
+                    continue
+                try:
+                    p_val = float(prob)
+                except (TypeError, ValueError):
+                    continue
+                if math.isnan(p_val) or math.isinf(p_val) or not (0.0 <= p_val <= 1.0):
+                    continue
+
+                ev = evaluate_market_match(
+                    question_text,
+                    q_text,
+                    min_similarity=self.config.market_min_similarity,
+                    target_resolve_time=target_resolve_time,
+                    candidate_end_time=m.get("closeTime"),
+                )
+                if not ev.is_match:
+                    continue
+
+                seen_ids.add(mid)
+                scored.append(
+                    MarketSignal(
+                        source="manifold",
+                        market_id=mid,
+                        question=q_text,
+                        probability=p_val,
+                        similarity=ev.score,
+                        volume_usd=float(m.get("volume") or 0.0),
+                        liquidity=liquidity,
+                        url=str(m.get("url") or ""),
+                        is_closed=bool(m.get("isResolved", False)),
+                        metadata={
+                            "token_jaccard": ev.token_jaccard,
+                            "entity_score": ev.entity_score,
+                            "shared_entities": list(ev.shared_entities),
+                        },
+                    )
+                )
 
         scored.sort(
             key=lambda s: (s.similarity, s.liquidity, s.volume_usd),
             reverse=True,
         )
-        return scored[:top_k], "ok"
+        return scored[:top_k], last_status
 
     def gather_consensus(
         self,

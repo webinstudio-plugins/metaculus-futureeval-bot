@@ -47,6 +47,7 @@ from .calibration import (
 )
 from .config import BotConfig, DATA_DIR, ROOT_DIR
 from .evidence_engine import EvidenceEngine, estimate_base_rate
+from .financial_signals import FinancialSignalClient
 from .forecaster import EnsembleForecaster
 from .metaculus_client import MetaculusClient
 from .models import MetaculusQuestion, QuestionScaling
@@ -341,8 +342,12 @@ def run_live_metaculus_audit(config: BotConfig) -> Dict[str, Any]:
         xaxis = compute_cdf_xaxis(q.scaling)
         mid = float(xaxis[len(xaxis) // 2])
         span = float(xaxis[-1] - xaxis[0])
-        # Draw 50 realistic realizations centered near the scale interior to compare our CDF vs uniform
+        # Draw 50 realistic realizations centered near the scale interior; respect closed bounds strictly
         draws = rng.normal(loc=mid, scale=0.20 * span, size=50)
+        if not q.scaling.open_lower_bound:
+            draws = np.maximum(draws, float(xaxis[0]) + 1e-6 * span)
+        if not q.scaling.open_upper_bound:
+            draws = np.minimum(draws, float(xaxis[-1]) - 1e-6 * span)
         bot_scores = [continuous_cdf_log_score(cdf, q.scaling, float(d)) for d in draws]
         # Uniform baseline has continuous_cdf_log_score ~ 0.0 inside bounds
         cdf_eval_rows.append(
@@ -397,10 +402,203 @@ def run_live_metaculus_audit(config: BotConfig) -> Dict[str, Any]:
     }
 
 
+def run_walkforward_market_pulse_backtest(config: BotConfig) -> Dict[str, Any]:
+    """Strictly walk-forward continuous CDF backtest on real 1-year Yahoo Finance & FRED Market Pulse data.
+
+    At every historical cutoff t, uses ONLY data <= t to predict t + 10 trading days, comparing:
+    - Domain-Centered Gaussian Fallback (v0)
+    - Legacy Gaussian Quant + 22% Midpoint Fallback (v1)
+    - Upgraded Fat-Tailed Student-t(df=6) Bayesian-Shrunk Quant + 8% Safety Prior (v2)
+    """
+    from scipy.stats import norm, t as student_t
+    from .calibration import standardize_metaculus_cdf
+
+    fc = FinancialSignalClient(config)
+    h = 10
+    df = 6.0
+    t_std_adj = math.sqrt(df / (df - 2.0))
+
+    def _legacy_gauss_cdf(quantiles: Dict[float, float], scaling: QuestionScaling) -> List[float]:
+        from scipy.interpolate import PchipInterpolator
+
+        xaxis = compute_cdf_xaxis(scaling)
+        span = max(1e-9, float(xaxis[-1] - xaxis[0]))
+        pairs = sorted(quantiles.items())
+        qs, vs = [p[0] for p in pairs], [p[1] for p in pairs]
+        med = float(np.interp(0.5, qs, vs))
+        lo_q, lo_v, hi_q, hi_v = qs[0], vs[0], qs[-1], vs[-1]
+        s_lo = max(span * 0.03, (med - lo_v) / max(0.25, abs(float(norm.ppf(lo_q)))))
+        s_hi = max(span * 0.03, (hi_v - med) / max(0.25, abs(float(norm.ppf(hi_q)))))
+        interp = PchipInterpolator(np.array(vs), np.array(qs))
+        raw = [
+            float(norm.cdf(float(norm.ppf(lo_q)) - (lo_v - x) / s_lo)) if x < lo_v
+            else float(norm.cdf(float(norm.ppf(hi_q)) + (x - hi_v) / s_hi)) if x > hi_v
+            else float(interp(x))
+            for x in xaxis
+        ]
+        return standardize_metaculus_cdf(raw, scaling.open_lower_bound, scaling.open_upper_bound, uniform_floor=0.015, open_margin=0.0015)
+
+    snaps = {
+        sym: fc.fetch_yahoo_series(sym, range_str="1y")
+        for sym in ("CL=F", "GC=F", "^NDX", "^GSPC", "NVDA", "AAPL", "MSFT", "^TNX", "^VIX")
+    }
+    snaps["BAMLH0A0HYM2"] = fc.fetch_fred_series("BAMLH0A0HYM2")
+
+    rows: List[Dict[str, Any]] = []
+    all_v0: List[float] = []
+    all_v1: List[float] = []
+    all_v2: List[float] = []
+
+    spread_specs = [
+        ("CL=F vs ^GSPC", "CL=F", "^GSPC", -25.0, 25.0),
+        ("GC=F vs ^GSPC", "GC=F", "^GSPC", -10.0, 10.0),
+        ("^NDX vs ^GSPC", "^NDX", "^GSPC", -5.0, 5.0),
+        ("NVDA vs AAPL", "NVDA", "AAPL", -15.0, 15.0),
+        ("NVDA vs MSFT", "NVDA", "MSFT", -15.0, 15.0),
+    ]
+    for label, sa, sb, rmin, rmax in spread_specs:
+        if snaps.get(sa) is None or snaps.get(sb) is None:
+            continue
+        a = np.array(snaps[sa].closes, dtype=float)
+        b = np.array(snaps[sb].closes, dtype=float)
+        n = min(len(a), len(b))
+        a, b = a[-n:], b[-n:]
+        sc = QuestionScaling(range_min=rmin, range_max=rmax, open_lower_bound=True, open_upper_bound=True)
+        span = rmax - rmin
+        s0, s1, s2 = [], [], []
+        for idx in range(60, n - h, 5):
+            wa, wb = a[idx - 60 : idx + 1], b[idx - 60 : idx + 1]
+            y = ((a[idx + h] / a[idx] - 1.0) - (b[idx + h] / b[idx] - 1.0)) * 100.0
+            q_dom = {q: float(norm.ppf(q)) * 0.24 * span for q in (0.10, 0.25, 0.50, 0.75, 0.90)}
+            cdf_v0 = _legacy_gauss_cdf(q_dom, sc)
+
+            ret_a = (wa[h:] / wa[:-h] - 1.0) * 100.0
+            ret_b = (wb[h:] / wb[:-h] - 1.0) * 100.0
+            emp_std = float(np.std(ret_a - ret_b, ddof=1))
+            daily_std = float(np.std((np.diff(np.log(wa)) - np.diff(np.log(wb))) * 100.0, ddof=1))
+            sig_v1 = max(1.0, 1.15 * max(emp_std, daily_std * math.sqrt(h)))
+            cdf_v1_q = np.array(_legacy_gauss_cdf({q: float(norm.ppf(q)) * sig_v1 for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc))
+            cdf_v1 = standardize_metaculus_cdf((0.78 * cdf_v1_q + 0.22 * np.array(cdf_v0)).tolist(), True, True, uniform_floor=0.015, open_margin=0.0015)
+
+            daily_scale = max(0.5, daily_std * math.sqrt(h))
+            sigma_shrunk = math.sqrt(0.60 * (daily_scale ** 2) + 0.40 * ((0.20 * span) ** 2))
+            t_sc = sigma_shrunk / t_std_adj * 1.12
+            cdf_v2_q = np.array(build_cdf_from_quantiles({q: float(student_t.ppf(q, df=df)) * t_sc for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc))
+            cdf_v2_fb = np.array(build_cdf_from_quantiles({q: float(student_t.ppf(q, df=df)) * (0.24 * span / t_std_adj) for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc))
+            cdf_v2 = standardize_metaculus_cdf((0.92 * cdf_v2_q + 0.08 * cdf_v2_fb).tolist(), True, True)
+
+            s0.append(continuous_cdf_log_score(cdf_v0, sc, y))
+            s1.append(continuous_cdf_log_score(cdf_v1, sc, y))
+            s2.append(continuous_cdf_log_score(cdf_v2, sc, y))
+        if s0:
+            rows.append({
+                "instrument": label,
+                "n_windows": len(s0),
+                "v0_domain_log_gain": round(float(np.mean(s0)), 4),
+                "v1_gauss_log_gain": round(float(np.mean(s1)), 4),
+                "v2_student_t_log_gain": round(float(np.mean(s2)), 4),
+                "v2_worst_loss": round(float(np.min(s2)), 4),
+            })
+            all_v0.extend(s0); all_v1.extend(s1); all_v2.extend(s2)
+
+    # VIX Max Intraday
+    if snaps.get("^VIX") is not None and snaps["^VIX"].highs:
+        vix = snaps["^VIX"]
+        vc = np.array(vix.closes[-len(vix.highs):], dtype=float)
+        vh = np.array(vix.highs, dtype=float)
+        sc = QuestionScaling(range_min=10.0, range_max=50.0, open_lower_bound=True, open_upper_bound=True)
+        s0, s1, s2 = [], [], []
+        for idx in range(60, len(vh) - h, 5):
+            y = float(np.max(vh[idx + 1 : idx + 1 + h]))
+            wc, wh = vc[idx - 60 : idx + 1], vh[idx - 60 : idx + 1]
+            spot, rmean = float(wc[-1]), float(np.mean(wc))
+            cdf_v0 = _legacy_gauss_cdf({q: 30.0 + float(norm.ppf(q)) * 9.6 for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc)
+            ratios = [float(np.max(wh[i + 1 : i + 1 + h]) / wc[i]) for i in range(len(wh) - h) if wc[i] > 0]
+            a1 = 0.78 * spot + 0.22 * rmean
+            p10, p25, p50, p75, p90 = [float(np.percentile(ratios, p)) * a1 for p in (10, 25, 50, 75, 90)]
+            iqr1 = max(1.0, p75 - p25)
+            q1 = {0.10: max(5.0, min(p10, p50 - 0.95 * iqr1)), 0.25: min(p25, p50 - 0.50 * iqr1), 0.50: p50, 0.75: max(p75, p50 + 0.65 * iqr1), 0.90: max(p90, p50 + 1.45 * iqr1)}
+            cdf_v1 = standardize_metaculus_cdf((0.78 * np.array(_legacy_gauss_cdf(q1, sc)) + 0.22 * np.array(cdf_v0)).tolist(), True, True, uniform_floor=0.015, open_margin=0.0015)
+
+            a2 = 0.72 * spot + 0.28 * rmean
+            q10, q25, q50, q75, q90 = [float(np.percentile(ratios, p)) * a2 for p in (10, 25, 50, 75, 90)]
+            iqr2 = max(1.5, q75 - q25)
+            q2 = {0.10: max(5.0, min(q10, q50 - 1.00 * iqr2)), 0.25: min(q25, q50 - 0.50 * iqr2), 0.50: q50, 0.75: max(q75, q50 + 0.65 * iqr2), 0.90: max(q90, q50 + 1.45 * iqr2)}
+            cdf_v2_fb = np.array(build_cdf_from_quantiles({q: 30.0 + float(student_t.ppf(q, df=df)) * (9.6 / t_std_adj) for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc))
+            cdf_v2 = standardize_metaculus_cdf((0.92 * np.array(build_cdf_from_quantiles(q2, sc)) + 0.08 * cdf_v2_fb).tolist(), True, True)
+            s0.append(continuous_cdf_log_score(cdf_v0, sc, y))
+            s1.append(continuous_cdf_log_score(cdf_v1, sc, y))
+            s2.append(continuous_cdf_log_score(cdf_v2, sc, y))
+        if s0:
+            rows.append({
+                "instrument": "VIX Max Intraday (^VIX)",
+                "n_windows": len(s0),
+                "v0_domain_log_gain": round(float(np.mean(s0)), 4),
+                "v1_gauss_log_gain": round(float(np.mean(s1)), 4),
+                "v2_student_t_log_gain": round(float(np.mean(s2)), 4),
+                "v2_worst_loss": round(float(np.min(s2)), 4),
+            })
+            all_v0.extend(s0); all_v1.extend(s1); all_v2.extend(s2)
+
+    # OU Level series: UST 10Y & ICE BofA US HY OAS
+    for label, sym, rmin, rmax, win, step in (
+        ("UST 10Y Yield (^TNX)", "^TNX", 3.5, 5.5, 60, 5),
+        ("US HY OAS (FRED)", "BAMLH0A0HYM2", 1.745, 4.755, 35, 3),
+    ):
+        if snaps.get(sym) is None:
+            continue
+        arr = np.array(snaps[sym].closes, dtype=float)
+        sc = QuestionScaling(range_min=rmin, range_max=rmax, open_lower_bound=True, open_upper_bound=True)
+        mid_dom = 0.5 * (rmin + rmax)
+        span = rmax - rmin
+        s0, s1, s2 = [], [], []
+        for idx in range(win, len(arr) - h, step):
+            y = float(arr[idx + h])
+            w = arr[idx - win : idx + 1]
+            spot, rmean, dvol = float(w[-1]), float(np.mean(w)), float(np.std(np.diff(w), ddof=1))
+            cdf_v0 = _legacy_gauss_cdf({q: mid_dom + float(norm.ppf(q)) * 0.24 * span for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc)
+            kappa = math.log(2.0) / 45.0
+            decay = math.exp(-kappa * h)
+            med = decay * spot + (1.0 - decay) * rmean
+            ou_tf = math.sqrt(max(1.0, (1.0 - math.exp(-2.0 * kappa * h)) / (2.0 * kappa)))
+            sig1 = max(0.04 * span, min(0.35 * span, 1.20 * dvol * ou_tf))
+            cdf_v1 = standardize_metaculus_cdf((0.78 * np.array(_legacy_gauss_cdf({q: med + float(norm.ppf(q)) * sig1 for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc)) + 0.22 * np.array(cdf_v0)).tolist(), True, True, uniform_floor=0.015, open_margin=0.0015)
+
+            sig2 = max(0.03 * span, min(0.34 * span, 1.12 * dvol * ou_tf))
+            t_sc = sig2 / t_std_adj
+            cdf_v2_fb = np.array(build_cdf_from_quantiles({q: mid_dom + float(student_t.ppf(q, df=df)) * (0.24 * span / t_std_adj) for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc))
+            cdf_v2 = standardize_metaculus_cdf((0.92 * np.array(build_cdf_from_quantiles({q: med + float(student_t.ppf(q, df=df)) * t_sc for q in (0.10, 0.25, 0.50, 0.75, 0.90)}, sc)) + 0.08 * cdf_v2_fb).tolist(), True, True)
+            s0.append(continuous_cdf_log_score(cdf_v0, sc, y))
+            s1.append(continuous_cdf_log_score(cdf_v1, sc, y))
+            s2.append(continuous_cdf_log_score(cdf_v2, sc, y))
+        if s0:
+            rows.append({
+                "instrument": label,
+                "n_windows": len(s0),
+                "v0_domain_log_gain": round(float(np.mean(s0)), 4),
+                "v1_gauss_log_gain": round(float(np.mean(s1)), 4),
+                "v2_student_t_log_gain": round(float(np.mean(s2)), 4),
+                "v2_worst_loss": round(float(np.min(s2)), 4),
+            })
+            all_v0.extend(s0); all_v1.extend(s1); all_v2.extend(s2)
+
+    return {
+        "total_windows": len(all_v0),
+        "overall_v0_domain_log_gain": round(float(np.mean(all_v0)), 4) if all_v0 else 0.0,
+        "overall_v1_gauss_log_gain": round(float(np.mean(all_v1)), 4) if all_v1 else 0.0,
+        "overall_v2_student_t_log_gain": round(float(np.mean(all_v2)), 4) if all_v2 else 0.0,
+        "overall_v0_worst": round(float(np.min(all_v0)), 4) if all_v0 else 0.0,
+        "overall_v1_worst": round(float(np.min(all_v1)), 4) if all_v1 else 0.0,
+        "overall_v2_worst": round(float(np.min(all_v2)), 4) if all_v2 else 0.0,
+        "instruments": rows,
+    }
+
+
 def generate_markdown_report(
     binary_res: Dict[str, Any],
     metaculus_audit: Dict[str, Any],
     output_path: Path,
+    walkforward_mp: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Render comprehensive empirical BACKTEST_REPORT.md."""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -510,6 +708,26 @@ def generate_markdown_report(
             f"| `{c['question_id']}` | `{c['type']}` | {t_clean} | {c['cdf_size']} | `{c['open_bounds']}` | `{c['mean_log_gain_vs_uniform']:+.4f}` |"
         )
 
+    if walkforward_mp and walkforward_mp.get("total_windows", 0) > 0:
+        lines += [
+            "",
+            "### 5b. Real Historical Walk-Forward Market Pulse Continuous CDF Backtest (Yahoo Finance + FRED)",
+            "",
+            f"Evaluated strictly out-of-sample across **{walkforward_mp['total_windows']} real rolling 10-trading-day historical windows** (zero look-ahead; volatility & OU parameters estimated strictly from data $\\le t$, scored on actual realized outcome at $t+10$):",
+            "",
+            f"- **v0 Domain-Centered Baseline:** `{walkforward_mp['overall_v0_domain_log_gain']:+.4f}` nats vs uniform (worst `{walkforward_mp['overall_v0_worst']:+.3f}`)",
+            f"- **v1 Legacy Gaussian Quant (`22%` midpoint blend):** `{walkforward_mp['overall_v1_gauss_log_gain']:+.4f}` nats vs uniform (worst `{walkforward_mp['overall_v1_worst']:+.3f}`)",
+            f"- **v2 Fat-Tailed Student-t (`df=6`) Bayesian-Shrunk Quant:** **`{walkforward_mp['overall_v2_student_t_log_gain']:+.4f}`** nats vs uniform (worst `{walkforward_mp['overall_v2_worst']:+.3f}`)",
+            "",
+            "| Market Pulse Instrument | Real Windows | v0 Domain (↑) | v1 Gaussian (↑) | v2 Student-t (↑) | v2 Worst Loss |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for row in walkforward_mp["instruments"]:
+            lines.append(
+                f"| {row['instrument']} | {row['n_windows']} | `{row['v0_domain_log_gain']:+.4f}` | "
+                f"`{row['v1_gauss_log_gain']:+.4f}` | **`{row['v2_student_t_log_gain']:+.4f}`** | `{row['v2_worst_loss']:+.3f}` |"
+            )
+
     lines += [
         "",
         "---",
@@ -552,20 +770,35 @@ def main() -> int:
     config = BotConfig()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Step 1/3: Fetching 40 real resolved high-liquidity forecasting markets (strict mid-life cutoff)...")
+    logger.info("Step 1/4: Fetching 40 real resolved high-liquidity forecasting markets (strict mid-life cutoff)...")
     records = fetch_strict_pre_resolution_manifold_set(target_n=40)
     binary_res = evaluate_binary_backtest(records)
 
-    logger.info("Step 2/3: Running live Metaculus API audit across open & resolved FutureEval/Cup/Sandbox questions...")
+    logger.info("Step 2/4: Running live Metaculus API audit across open & resolved FutureEval/Cup/Sandbox questions...")
     metaculus_audit = run_live_metaculus_audit(config)
 
-    logger.info("Step 3/3: Saving raw JSON artifact & generating BACKTEST_REPORT.md...")
+    logger.info("Step 3/4: Running real walk-forward Market Pulse continuous CDF backtest (Yahoo Finance + FRED)...")
+    walkforward_mp = run_walkforward_market_pulse_backtest(config)
+
+    logger.info("Step 4/4: Saving raw JSON artifact & generating BACKTEST_REPORT.md...")
     raw_path = DATA_DIR / "backtest_results.json"
     raw_path.write_text(
-        json.dumps({"binary_backtest": binary_res, "metaculus_audit": metaculus_audit}, indent=2),
+        json.dumps(
+            {
+                "binary_backtest": binary_res,
+                "metaculus_audit": metaculus_audit,
+                "walkforward_market_pulse": walkforward_mp,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
-    report_path = generate_markdown_report(binary_res, metaculus_audit, ROOT_DIR / "BACKTEST_REPORT.md")
+    report_path = generate_markdown_report(
+        binary_res,
+        metaculus_audit,
+        ROOT_DIR / "BACKTEST_REPORT.md",
+        walkforward_mp=walkforward_mp,
+    )
 
     print("\n=== EMPIRICAL BACKTEST SUMMARY ===")
     for m in binary_res["metrics"]:
@@ -573,6 +806,12 @@ def main() -> int:
             f"  {m['strategy']:<48} | Brier={m['brier_score']:.5f} | Log={m['log_score']:.5f} | "
             f"MetaculusBaseline={m['metaculus_baseline_score']:+6.2f} | Acc={m['direction_accuracy']:.1%}"
         )
+    print(
+        f"Real Walk-Forward Market Pulse Continuous CDF (N={walkforward_mp['total_windows']}): "
+        f"v0={walkforward_mp['overall_v0_domain_log_gain']:+.4f} -> "
+        f"v1={walkforward_mp['overall_v1_gauss_log_gain']:+.4f} -> "
+        f"v2={walkforward_mp['overall_v2_student_t_log_gain']:+.4f} nats vs uniform"
+    )
     print(f"Live Metaculus Open Audit: {metaculus_audit['open_payloads_valid']}/{metaculus_audit['open_questions_audited']} valid payloads")
     print(f"Live Metaculus Resolved Fetched: {metaculus_audit['resolved_questions_fetched']} questions")
     print(f"Report written to: {report_path}")

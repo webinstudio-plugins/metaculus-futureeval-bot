@@ -1,6 +1,6 @@
 # Metaculus FutureEval Autonomous Bot — Empirical Backtest & Live API Validation Report
 
-- **Generated:** `2026-12-13 14:54 UTC`
+- **Generated:** `2026-12-15 03:06 UTC`
 - **Mode:** Zero-API-Cost Statistical + Live Prediction-Market Calibration Pipeline (reproducible without paid LLM keys)
 - **API Verification:** Live HTTP GET against `https://www.metaculus.com/api/`, `https://api.manifold.markets/v0/`, `https://api.elections.kalshi.com/trade-api/v2/`, Wikipedia, Wikidata, and Google News RSS
 
@@ -64,21 +64,21 @@ Dataset: **40 real resolved binary forecasting questions** (empirical Yes rate =
 
 | Post ID | Q ID | Tournament | Type | Forecast Summary | Markets Matched | News/Wiki | Valid |
 |---:|---:|---|---|---|---|---:|:---:|
-| `46223` | `46450` | `bot-testing-area` | `multiple_choice` | MC(sum=1.0) | 2 | 7 | PASS |
+| `46223` | `46450` | `bot-testing-area` | `multiple_choice` | MC(sum=1.0) | 4 | 7 | PASS |
 | `46224` | `46451` | `bot-testing-area` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
 | `45517` | `45708` | `bot-testing-area` | `discrete` | CDF(72 pts) | 0 | 7 | PASS |
-| `43327` | `43332` | `bot-testing-area` | `binary` | P(Yes)=40.59% | 0 | 7 | PASS |
+| `43327` | `43332` | `bot-testing-area` | `binary` | P(Yes)=42.83% | 0 | 7 | PASS |
 | `43324` | `43326` | `bot-testing-area` | `date` | CDF(201 pts) | 0 | 7 | PASS |
-| `43323` | `43325` | `bot-testing-area` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
+| `43323` | `43325` | `bot-testing-area` | `numeric` | CDF(201 pts) | 1 | 7 | PASS |
 | `43321` | `43322` | `bot-testing-area` | `discrete` | CDF(17 pts) | 0 | 7 | PASS |
-| `43325` | `43330` | `bot-testing-area` | `binary` | P(Yes)=44.11% | 0 | 7 | PASS |
-| `43325` | `43329` | `bot-testing-area` | `binary` | P(Yes)=33.65% | 0 | 7 | PASS |
+| `43325` | `43330` | `bot-testing-area` | `binary` | P(Yes)=45.00% | 0 | 7 | PASS |
+| `43325` | `43329` | `bot-testing-area` | `binary` | P(Yes)=36.00% | 0 | 7 | PASS |
 | `43322` | `43324` | `bot-testing-area` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
 | `46904` | `47162` | `metaculus-cup-fall-2026` | `discrete` | CDF(11 pts) | 0 | 7 | PASS |
 | `46905` | `47163` | `metaculus-cup-fall-2026` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
-| `46923` | `47177` | `metaculus-cup-fall-2026` | `numeric` | CDF(201 pts) | 0 | 6 | PASS |
-| `46932` | `47186` | `metaculus-cup-fall-2026` | `binary` | P(Yes)=23.84% | 0 | 7 | PASS |
-| `46799` | `47060` | `metaculus-cup-fall-2026` | `binary` | P(Yes)=40.59% | 0 | 7 | PASS |
+| `46923` | `47177` | `metaculus-cup-fall-2026` | `numeric` | CDF(201 pts) | 0 | 7 | PASS |
+| `46932` | `47186` | `metaculus-cup-fall-2026` | `binary` | P(Yes)=27.20% | 0 | 7 | PASS |
+| `46799` | `47060` | `metaculus-cup-fall-2026` | `binary` | P(Yes)=42.00% | 0 | 7 | PASS |
 
 ---
 
@@ -88,15 +88,34 @@ Validated exact 201-point (and variable-length `discrete`) CDF generation on rea
 
 | Q ID | Type | Title | CDF Points | Open Bounds (L, U) | Mean Log-Score Gain vs Uniform |
 |---:|---|---|---:|:---:|---:|
-| `46451` | `numeric` | What will net outlays by the US government be in millions of doll | 201 | `(True, True)` | `+0.2554` |
-| `45708` | `discrete` | What will the average new forecasters per day be on this question | 72 | `(True, True)` | `+0.2037` |
-| `43326` | `date` | When will martial law be lifted in at least 3/4 of Ukraine? | 201 | `(False, True)` | `+0.2189` |
-| `43325` | `numeric` | What will be Donald Trump's net approval on December 31, 2026? | 201 | `(True, True)` | `-0.0945` |
-| `43322` | `discrete` | How many of these 15 top US executive branch officials will be ou | 17 | `(False, False)` | `+0.1343` |
-| `43324` | `numeric` | What will the average interest rate on the US federal government' | 201 | `(True, True)` | `+0.2125` |
-| `47162` | `discrete` | How many regions in England will have Cold-Health Alerts on Decem | 11 | `(False, False)` | `-0.6824` |
-| `47163` | `numeric` | What first round vote share will Radomir Saičić win in the 2026 S | 201 | `(True, True)` | `+0.1817` |
-| `47177` | `numeric` | What will be the weekly overall influenza hospital admission rate | 201 | `(True, True)` | `-0.2132` |
+| `46451` | `numeric` | What will net outlays by the US government be in millions of doll | 201 | `(True, True)` | `+0.2846` |
+| `45708` | `discrete` | What will the average new forecasters per day be on this question | 72 | `(True, True)` | `+0.1984` |
+| `43326` | `date` | When will martial law be lifted in at least 3/4 of Ukraine? | 201 | `(False, True)` | `+0.2662` |
+| `43325` | `numeric` | What will be Donald Trump's net approval on December 31, 2026? | 201 | `(True, True)` | `+0.1058` |
+| `43322` | `discrete` | How many of these 15 top US executive branch officials will be ou | 17 | `(False, False)` | `+0.2145` |
+| `43324` | `numeric` | What will the average interest rate on the US federal government' | 201 | `(True, True)` | `+0.1492` |
+| `47162` | `discrete` | How many regions in England will have Cold-Health Alerts on Decem | 11 | `(False, False)` | `+0.0430` |
+| `47163` | `numeric` | What first round vote share will Radomir Saičić win in the 2026 S | 201 | `(True, True)` | `+0.1728` |
+| `47177` | `numeric` | What will be the weekly overall influenza hospital admission rate | 201 | `(True, True)` | `-0.0007` |
+
+### 5b. Real Historical Walk-Forward Market Pulse Continuous CDF Backtest (Yahoo Finance + FRED)
+
+Evaluated strictly out-of-sample across **274 real rolling 10-trading-day historical windows** (zero look-ahead; volatility & OU parameters estimated strictly from data $\le t$, scored on actual realized outcome at $t+10$):
+
+- **v0 Domain-Centered Baseline:** `+0.1051` nats vs uniform (worst `-1.272`)
+- **v1 Legacy Gaussian Quant (`22%` midpoint blend):** `+0.3126` nats vs uniform (worst `-1.477`)
+- **v2 Fat-Tailed Student-t (`df=6`) Bayesian-Shrunk Quant:** **`+0.3335`** nats vs uniform (worst `-1.674`)
+
+| Market Pulse Instrument | Real Windows | v0 Domain (↑) | v1 Gaussian (↑) | v2 Student-t (↑) | v2 Worst Loss |
+|---|---:|---:|---:|---:|---:|
+| CL=F vs ^GSPC | 37 | `-0.0081` | `+0.0074` | **`+0.0056`** | `-1.372` |
+| GC=F vs ^GSPC | 37 | `+0.0965` | `-0.0010` | **`+0.0402`** | `-0.792` |
+| ^NDX vs ^GSPC | 37 | `+0.1198` | `+0.0416` | **`+0.0362`** | `-1.518` |
+| NVDA vs AAPL | 37 | `-0.0034` | `-0.0148` | **`+0.0037`** | `-0.817` |
+| NVDA vs MSFT | 37 | `+0.1331` | `+0.0803` | **`+0.1417`** | `-1.028` |
+| VIX Max Intraday (^VIX) | 37 | `+0.0294` | `+0.8025` | **`+0.8082`** | `-1.674` |
+| UST 10Y Yield (^TNX) | 37 | `+0.2335` | `+0.9793` | **`+1.0123`** | `-1.183` |
+| US HY OAS (FRED) | 15 | `+0.4371` | `+1.0348` | **`+1.0404`** | `-0.678` |
 
 ---
 

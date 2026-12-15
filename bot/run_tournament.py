@@ -79,6 +79,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Skip questions already forecasted by this bot account (default: True).",
     )
     parser.add_argument(
+        "--force-refresh-tournament",
+        action="append",
+        dest="force_refresh_tournaments",
+        default=[],
+        help="Tournament slug/ID to re-forecast even if already forecasted (e.g. market-pulse-26q4 after model upgrade).",
+    )
+    parser.add_argument(
         "--no-comments",
         action="store_true",
         default=False,
@@ -189,9 +196,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         summary["external_api_health"] = api_health
         logger.info("External $0 API health: %s", json.dumps(api_health))
 
+    force_refresh_set = {s.strip().lower() for s in (args.force_refresh_tournaments or []) if s.strip()}
+
     for slug in tournaments:
         resolved = client.resolve_tournament_target(slug)
         query_key = resolved["query_key"]
+        is_force_refresh = any(
+            str(k or "").strip().lower() in force_refresh_set
+            for k in (slug, resolved.get("slug"), resolved.get("id"))
+        )
+        skip_for_tournament = bool(args.skip_forecasted) and not is_force_refresh
         summary["resolved_tournaments"].append(
             {
                 "requested": slug,
@@ -200,22 +214,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "start_date": resolved.get("start_date"),
                 "forecasting_end_date": resolved.get("forecasting_end_date"),
                 "resolved_via": resolved.get("resolved_via"),
+                "force_refresh": is_force_refresh,
             }
         )
         logger.info(
-            "=== Fetching open questions for tournament: %s (resolved id=%s slug=%s via=%s fend=%s) ===",
+            "=== Fetching open questions for tournament: %s (resolved id=%s slug=%s via=%s fend=%s refresh=%s) ===",
             slug,
             resolved.get("id"),
             resolved.get("slug"),
             resolved.get("resolved_via"),
             resolved.get("forecasting_end_date"),
+            is_force_refresh,
         )
         try:
             questions = client.fetch_open_questions(
                 tournament=query_key,
                 limit=args.max_questions,
                 hydrate_details=True,
-                skip_hydrate_if_forecasted=args.skip_forecasted,
+                skip_hydrate_if_forecasted=skip_for_tournament,
             )
         except Exception as exc:
             logger.error("Failed to fetch questions for %s (key=%s): %s", slug, query_key, exc)
@@ -224,7 +240,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         logger.info("Found %d forecastable open question(s) in %s (id=%s)", len(questions), slug, resolved.get("id"))
         for q in questions[: args.max_questions]:
-            if args.skip_forecasted and q.already_forecasted:
+            if skip_for_tournament and q.already_forecasted:
                 logger.info("Skipping already-forecasted q=%s (%s)", q.question_id, q.title[:60])
                 summary["skipped"] += 1
                 continue
@@ -236,10 +252,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     evidence,
                     force_statistical=args.statistical_only,
                 )
+                # Never spam duplicate reasoning comments when refreshing an already-forecasted question
+                should_comment = (not args.no_comments) and (not q.already_forecasted)
                 submitted, commented = client.submit_forecast(
                     forecast,
                     dry_run=dry_run,
-                    post_comment=not args.no_comments,
+                    post_comment=should_comment,
                     is_private_comment=True,
                 )
                 forecaster.append_ledger(forecast)

@@ -8,13 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: dry-run or live"
+        description: "Run mode: live (default when METACULUS_TOKEN is set) or dry-run"
         required: true
-        default: "dry-run"
+        default: "live"
         type: choice
         options:
-          - dry-run
           - live
+          - dry-run
       tournaments:
         description: "Comma-separated tournament slugs (default: fall-futureeval-2026,minibench,market-pulse-26q4)"
         required: false
@@ -23,6 +23,10 @@ on:
         description: "Max questions per tournament per run"
         required: false
         default: "50"
+      force_refresh_tournaments:
+        description: "Optional comma-separated tournament slugs to re-forecast even if already forecasted (e.g. market-pulse-26q4 after model upgrade)"
+        required: false
+        default: ""
       check_apis:
         description: "Run external $0 API health probe (Polymarket/Manifold/Kalshi/Yahoo/FRED)"
         required: false
@@ -72,15 +76,16 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode }}"
           if [ -z "$MODE" ]; then
-            if [ -n "$METACULUS_TOKEN" ]; then
-              MODE="live"
-            else
-              MODE="dry-run"
-            fi
+            MODE="live"
+          fi
+          if [ "$MODE" = "live" ] && [ -z "$METACULUS_TOKEN" ]; then
+            echo "::warning::METACULUS_TOKEN is empty; safely falling back from live to dry-run mode."
+            MODE="dry-run"
           fi
 
           TOURNAMENTS="${{ github.event.inputs.tournaments || 'fall-futureeval-2026,minibench,market-pulse-26q4' }}"
           MAX_Q="${{ github.event.inputs.max_questions || '50' }}"
+          FORCE_REFRESH="${{ github.event.inputs.force_refresh_tournaments || '' }}"
           CHECK_APIS="${{ github.event.inputs.check_apis || 'false' }}"
 
           ARGS=""
@@ -91,6 +96,16 @@ jobs:
               ARGS="$ARGS --tournament $trimmed"
             fi
           done
+
+          if [ -n "$FORCE_REFRESH" ]; then
+            IFS=',' read -ra RSLUGS <<< "$FORCE_REFRESH"
+            for rslug in "${RSLUGS[@]}"; do
+              rtrimmed=$(echo "$rslug" | xargs)
+              if [ -n "$rtrimmed" ]; then
+                ARGS="$ARGS --force-refresh-tournament $rtrimmed"
+              fi
+            done
+          fi
 
           if [ "$CHECK_APIS" = "true" ]; then
             ARGS="$ARGS --check-apis"

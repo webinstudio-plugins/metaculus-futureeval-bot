@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import requests
-from scipy.stats import norm
+from scipy.stats import norm, t as student_t
 
 from .calibration import (
     build_cdf_from_quantiles,
@@ -320,6 +320,7 @@ class StatisticalFallbackModel:
         return prior_components
 
     _DATE_STRIP_RE = re.compile(
+        r"(?m)^\s*\d+[\.\)]\s+|"
         r"\b(?:"
         r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
         r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|"
@@ -327,8 +328,10 @@ class StatisticalFallbackModel:
         r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?(?:,?\s+\d{4})?|"
         r"20\d{2}-\d{2}-\d{2}|"
         r"q[1-4]\s*(?:fy)?20\d{2}|fy\s*20\d{2}|"
-        r"\d+(?:\.\d+)?\s*[-]?\s*(?:days?|weeks?|months?|years?|hours?|minutes?|man|member|year-old|round|st|nd|rd|th)|"
-        r"(?:top|first|last|next)\s+\d+"
+        r"\d+(?:\.\d+)?\s*[-]?\s*(?:days?|weeks?|months?|years?|hours?|minutes?|man|member|year-old|round|st|nd|rd|th|"
+        r"regions?|states?|officials?|countries?|members?|seats?|teams?|candidates?|provinces?|districts?|mw|gw|kw)|"
+        r"(?:top|first|last|next|out\s+of|of\s+these|of\s+the|at\s+least|at\s+most|more\s+than|less\s+than|fewer\s+than|"
+        r"minimum\s+of|maximum\s+of|threshold\s+of)\s+\d+(?:,\d{3})*(?:\.\d+)?"
         r")\b",
         flags=re.IGNORECASE,
     )
@@ -343,18 +346,17 @@ class StatisticalFallbackModel:
         question: MetaculusQuestion,
         evidence: EvidenceBundle,
     ) -> List[Tuple[float, float]]:
-        """Extract weighted `(value, weight)` in-range numeric reference anchors, stripping dates & durations."""
+        """Extract weighted `(value, weight)` in-range numeric reference anchors, stripping dates/denominators/lists."""
         xaxis = compute_cdf_xaxis(question.scaling)
         rmin, rmax = float(xaxis[0]), float(xaxis[-1])
         span = max(1e-9, rmax - rmin)
         lo_guard = rmin - 0.10 * span
         hi_guard = rmax + 0.10 * span
 
-        corpus = " . ".join(
-            [question.description, question.resolution_criteria]
-            + [c.title + " " + c.snippet for c in evidence.context_snippets[:4]]
-        )
-        # Strip calendar dates, fiscal quarters, durations, and ordinals before scanning numbers
+        # Exclude noisy Google News RSS headlines from raw numeric scraping (prevents stray headline numbers)
+        wiki_snips = [c.title + " " + c.snippet for c in evidence.context_snippets if c.source == "wikipedia"][:2]
+        corpus = " . ".join([question.description, question.resolution_criteria] + wiki_snips)
+        # Strip numbered lists, calendar dates, fiscal quarters, durations, denominators, and thresholds
         cleaned = self._DATE_STRIP_RE.sub(" ", corpus)
 
         # Exclude 4-digit calendar years (1990-2035) unless range actually covers years
@@ -403,86 +405,108 @@ class StatisticalFallbackModel:
         question: MetaculusQuestion,
         evidence: EvidenceBundle,
     ) -> List[ComponentEstimate]:
-        """Build calibrated quantile component(s) for numeric, discrete, and date questions."""
+        """Build calibrated fat-tailed Student-t quantile component(s) for numeric, discrete, and date questions."""
         xaxis = compute_cdf_xaxis(question.scaling)
         rmin, rmax = float(xaxis[0]), float(xaxis[-1])
         span = max(1e-9, rmax - rmin)
         u_grid = np.linspace(0.0, 1.0, len(xaxis))
         is_log_scaled = question.scaling.zero_point is not None
+        df = 6.0
+        t_std_adj = math.sqrt(df / (df - 2.0))
 
         anchors = self._extract_numeric_anchors(question, evidence)
+        strong_anchors = [(v, w) for v, w in anchors if w >= 2.0]
+        is_cumulative = bool(re.search(r"\bcumulative\b", f"{question.title} {question.resolution_criteria}", flags=re.IGNORECASE))
+
         if is_log_scaled:
             # Operate in transformed CDF coordinate space u in [0, 1] so log-scaled ranges never dump mass out-of-bounds
-            if anchors:
+            if strong_anchors:
+                anchor_med = self._weighted_median(strong_anchors)
+                u_anchor = float(np.interp(anchor_med, xaxis, u_grid))
+                u_med = 0.55 * u_anchor + 0.45 * 0.50
+                u_sigma = 0.22
+                reason = (
+                    f"Log-scaled Student-t CDF anchored on {len(strong_anchors)} contextual value(s) "
+                    f"(w_med={anchor_med:.4g}, u={u_med:.2f})."
+                )
+            elif anchors:
                 anchor_med = self._weighted_median(anchors)
                 u_anchor = float(np.interp(anchor_med, xaxis, u_grid))
-                u_med = 0.60 * u_anchor + 0.40 * 0.50
-                u_sigma = 0.20
+                u_med = 0.22 * u_anchor + 0.78 * 0.50
+                u_sigma = 0.24
                 reason = (
-                    f"Log-scaled CDF anchored on {len(anchors)} reference value(s) "
+                    f"Log-scaled Student-t CDF with conservative shrinkage on {len(anchors)} weak reference(s) "
                     f"(w_med={anchor_med:.4g}, u={u_med:.2f})."
                 )
             else:
                 u_med = 0.50
-                u_sigma = 0.22
-                reason = f"Log-scaled domain-centered prior on [{rmin:.4g}, {rmax:.4g}] (zero_point={question.scaling.zero_point})."
+                u_sigma = 0.24
+                reason = f"Log-scaled domain-centered Student-t prior on [{rmin:.4g}, {rmax:.4g}] (zero_point={question.scaling.zero_point})."
+            t_u_scale = u_sigma / t_std_adj
             quantiles = {
-                q: float(np.interp(max(0.01, min(0.99, u_med + norm.ppf(q) * u_sigma)), u_grid, xaxis))
+                q: float(np.interp(max(0.01, min(0.99, u_med + float(student_t.ppf(q, df=df)) * t_u_scale)), u_grid, xaxis))
                 for q in (0.10, 0.25, 0.50, 0.75, 0.90)
             }
-        elif len(anchors) >= 2:
-            vals = [v for v, _ in anchors]
-            anchor_med = self._weighted_median(anchors)
+        elif strong_anchors:
+            vals = [v for v, _ in strong_anchors]
+            anchor_med = self._weighted_median(strong_anchors)
             mid = float(xaxis[len(xaxis) // 2])
-            med = 0.68 * anchor_med + 0.32 * mid
-            iqr = float(np.percentile(vals, 75) - np.percentile(vals, 25))
-            sigma = max(0.13 * span, min(0.32 * span, 0.74 * iqr if iqr > 0 else 0.21 * span))
+            if is_cumulative:
+                # Cumulative totals are non-decreasing: never pull median below latest confirmed count
+                latest_anchor = max(vals) if len(vals) <= 4 else anchor_med
+                med = max(latest_anchor, min(rmax - 0.12 * span, 0.65 * latest_anchor + 0.35 * mid + 0.04 * span))
+            else:
+                med = 0.55 * anchor_med + 0.45 * mid
+            iqr = float(np.percentile(vals, 75) - np.percentile(vals, 25)) if len(vals) >= 2 else 0.0
+            sigma = max(0.20 * span, min(0.32 * span, 0.74 * iqr if iqr > 0 else 0.23 * span))
+            t_scale = sigma / t_std_adj
             reason = (
-                f"Anchored on {len(anchors)} contextual reference values "
+                f"Student-t(df=6) CDF anchored on {len(strong_anchors)} contextual reference value(s) "
                 f"(w_median={anchor_med:.4g}) blended with scale center ({mid:.4g})."
             )
             quantiles = {
-                0.10: med + norm.ppf(0.10) * sigma,
-                0.25: med + norm.ppf(0.25) * sigma,
-                0.50: med,
-                0.75: med + norm.ppf(0.75) * sigma,
-                0.90: med + norm.ppf(0.90) * sigma,
+                q: med + float(student_t.ppf(q, df=df)) * t_scale
+                for q in (0.10, 0.25, 0.50, 0.75, 0.90)
             }
-        elif len(anchors) == 1:
+        elif anchors:
+            # Weak/uncontextualized text numbers: heavy Bayesian shrinkage toward domain midpoint
+            vals = [v for v, _ in anchors]
+            anchor_med = self._weighted_median(anchors)
             mid = float(xaxis[len(xaxis) // 2])
-            med = 0.58 * anchors[0][0] + 0.42 * mid
-            sigma = 0.21 * span
-            reason = f"Anchored on reference value {anchors[0][0]:.4g} blended with domain midpoint {mid:.4g}."
+            med = 0.20 * anchor_med + 0.80 * mid
+            iqr = float(np.percentile(vals, 75) - np.percentile(vals, 25)) if len(vals) >= 2 else 0.0
+            sigma = max(0.23 * span, min(0.32 * span, 0.74 * iqr if iqr > 0 else 0.25 * span))
+            t_scale = sigma / t_std_adj
+            reason = (
+                f"Conservative domain-shrunk Student-t(df=6) CDF ({len(anchors)} weak text ref(s), "
+                f"median={med:.4g}, center={mid:.4g})."
+            )
             quantiles = {
-                0.10: med + norm.ppf(0.10) * sigma,
-                0.25: med + norm.ppf(0.25) * sigma,
-                0.50: med,
-                0.75: med + norm.ppf(0.75) * sigma,
-                0.90: med + norm.ppf(0.90) * sigma,
+                q: med + float(student_t.ppf(q, df=df)) * t_scale
+                for q in (0.10, 0.25, 0.50, 0.75, 0.90)
             }
         else:
             med = float(xaxis[len(xaxis) // 2])
             sigma = 0.24 * span
-            reason = f"Uninformative domain-centered prior on [{rmin:.4g}, {rmax:.4g}] (median={med:.4g})."
+            t_scale = sigma / t_std_adj
+            reason = f"Domain-centered Student-t(df=6) prior on [{rmin:.4g}, {rmax:.4g}] (median={med:.4g})."
             quantiles = {
-                0.10: med + norm.ppf(0.10) * sigma,
-                0.25: med + norm.ppf(0.25) * sigma,
-                0.50: med,
-                0.75: med + norm.ppf(0.75) * sigma,
-                0.90: med + norm.ppf(0.90) * sigma,
+                q: med + float(student_t.ppf(q, df=df)) * t_scale
+                for q in (0.10, 0.25, 0.50, 0.75, 0.90)
             }
 
+        has_quant = bool(evidence.quant_signal and evidence.quant_signal.numeric_quantiles)
         fallback_comp = ComponentEstimate(
             provider="statistical",
             model="anchored_parametric_cdf",
-            weight=0.22 if (evidence.quant_signal and evidence.quant_signal.numeric_quantiles) else 1.0,
+            weight=0.08 if has_quant else 1.0,
             numeric_quantiles=quantiles,
             reasoning=reason,
         )
 
         # If live quantitative financial/macro/crypto/FX data produced calibrated quantiles, prioritize it!
         qsig = evidence.quant_signal
-        if qsig is not None and qsig.numeric_quantiles:
+        if has_quant and qsig is not None:
             quant_comp = ComponentEstimate(
                 provider="quant_market_data",
                 model=qsig.model_name,
@@ -692,10 +716,24 @@ class EnsembleForecaster:
             all_components = llm_components + stat_components
             probs = [c.binary_prob for c in all_components if c.binary_prob is not None]
             weights = [c.weight for c in all_components if c.binary_prob is not None]
+            # Signal-aware extremizing: NEVER over-sharpen a standalone weak base-rate prior!
+            informative_providers = {
+                "openai", "anthropic", "gemini", "openrouter",
+                "prediction_markets", "quant_market_data",
+            }
+            n_informative = sum(
+                1 for c in all_components if c.binary_prob is not None and c.provider in informative_providers
+            )
+            if n_informative == 0:
+                eff_alpha = 1.0
+            elif n_informative == 1:
+                eff_alpha = min(self.config.extremize_alpha, 1.15)
+            else:
+                eff_alpha = self.config.extremize_alpha
             final_p = log_odds_pool(
                 probs=probs,
                 weights=weights,
-                alpha=self.config.extremize_alpha,
+                alpha=eff_alpha,
                 min_p=self.config.min_binary_prob,
                 max_p=self.config.max_binary_prob,
             )

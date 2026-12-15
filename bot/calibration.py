@@ -20,7 +20,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
-from scipy.stats import norm
+from scipy.stats import norm, t as student_t
 
 from .models import QuestionScaling
 
@@ -247,13 +247,15 @@ def standardize_metaculus_cdf(
     raw_cdf: Sequence[float],
     open_lower_bound: bool,
     open_upper_bound: bool,
+    uniform_floor: float = 0.035,
+    open_margin: float = 0.005,
 ) -> List[float]:
     """Enforce ALL Metaculus API CDF validation constraints (2026 spec).
 
     Constraints guaranteed with strict safety margins:
     1. Length preserved (201 for numeric/date; inbound_outcome_count + 1 for discrete)
-    2. Closed lower bound -> cdf[0] == 0.0; Open lower bound -> cdf[0] >= 0.001 (margin >= 0.0015)
-    3. Closed upper bound -> cdf[-1] == 1.0; Open upper bound -> cdf[-1] <= 0.999 (margin <= 0.9985)
+    2. Closed lower bound -> cdf[0] == 0.0; Open lower bound -> cdf[0] >= 0.001 (margin >= 0.005)
+    3. Closed upper bound -> cdf[-1] == 1.0; Open upper bound -> cdf[-1] <= 0.999 (margin <= 0.995)
     4. Strictly increasing with min step >= 0.01 / inbound_bins (enforced with 1.05x safety margin)
     5. Maximum single-bin jump <= 0.20 * (200 / inbound_bins) (enforced with 0.95x safety margin)
     """
@@ -278,9 +280,9 @@ def standardize_metaculus_cdf(
     else:
         rescaled = np.clip((cdf - scale_lower) / inbound_mass, 0.0, 1.0)
 
-    # Mix with 1.5% uniform interior floor + 0.15% open-bound buffers for strict safety margins
-    open_margin = 0.0015
-    unif_floor = 0.015
+    # Mix with calibrated uniform interior safety floor + open-bound tail protection
+    open_margin = max(0.0015, min(0.05, float(open_margin)))
+    unif_floor = max(0.015, min(0.25, float(uniform_floor)))
     if open_lower_bound and open_upper_bound:
         scale_w = 1.0 - unif_floor - 2.0 * open_margin
         mixed = scale_w * rescaled + unif_floor * locations + open_margin
@@ -378,16 +380,20 @@ def standardize_metaculus_cdf(
 def build_cdf_from_quantiles(
     quantiles: Dict[float, float],
     scaling: QuestionScaling,
+    tail_df: float = 6.0,
+    uniform_floor: float = 0.035,
 ) -> List[float]:
-    """Generate a smooth, monotonic, Metaculus-valid CDF from declared quantiles.
+    """Generate a smooth, monotonic, fat-tailed Metaculus-valid CDF from declared quantiles.
 
     Uses monotone cubic Hermite (PCHIP) interpolation in the interior combined with
-    smooth Gaussian tails matched to the outer quantiles for open bounds.
+    fat-tailed Student-t (`df=tail_df`) tails anchored continuously at the outer quantiles
+    to prevent catastrophic log-loss blowups from tail surprises or parameter uncertainty.
     """
     xaxis = compute_cdf_xaxis(scaling)
     n = len(xaxis)
     rmin, rmax = float(xaxis[0]), float(xaxis[-1])
     span = max(1e-9, rmax - rmin)
+    df = max(2.5, float(tail_df))
 
     # Clean and sort quantile pairs
     pairs: List[Tuple[float, float]] = sorted(
@@ -396,13 +402,14 @@ def build_cdf_from_quantiles(
         if 0.0 < float(q) < 1.0 and not math.isnan(float(v)) and not math.isinf(float(v))
     )
     if len(pairs) < 2:
-        # Fallback: mildly informative bell centered in transformed CDF grid space (respects log scaling!)
+        # Fallback: fat-tailed Student-t bell centered in transformed CDF grid space (respects log scaling!)
         u = np.linspace(0.0, 1.0, n)
-        raw = norm.cdf(u, loc=0.5, scale=0.22)
+        raw = student_t.cdf(u, df=df, loc=0.5, scale=0.22)
         return standardize_metaculus_cdf(
             raw.tolist(),
             open_lower_bound=scaling.open_lower_bound,
             open_upper_bound=scaling.open_upper_bound,
+            uniform_floor=uniform_floor,
         )
 
     # Enforce strictly increasing quantile values (break ties smoothly)
@@ -418,35 +425,34 @@ def build_cdf_from_quantiles(
 
     if len(qs) < 2:
         mu = vs[0]
-        sigma = 0.22 * span
-        raw = norm.cdf(xaxis, loc=mu, scale=sigma)
+        scale = 0.22 * span
+        raw = student_t.cdf(xaxis, df=df, loc=mu, scale=scale)
         return standardize_metaculus_cdf(
             raw.tolist(),
             open_lower_bound=scaling.open_lower_bound,
             open_upper_bound=scaling.open_upper_bound,
+            uniform_floor=uniform_floor,
         )
 
-    # Estimate tail scales from outer quantiles for smooth Gaussian tails
+    # Estimate tail scales from outer quantiles for smooth fat-tailed Student-t extrapolation
     med = float(np.interp(0.5, qs, vs))
     low_q, low_v = qs[0], vs[0]
     high_q, high_v = qs[-1], vs[-1]
-    z_low = float(norm.ppf(low_q))
-    z_high = float(norm.ppf(high_q))
-    sigma_low = max(span * 0.03, (med - low_v) / max(0.25, abs(z_low)))
-    sigma_high = max(span * 0.03, (high_v - med) / max(0.25, abs(z_high)))
+    t_low = float(student_t.ppf(low_q, df=df))
+    t_high = float(student_t.ppf(high_q, df=df))
+    scale_low = max(span * 0.025, (med - low_v) / max(0.25, abs(t_low)))
+    scale_high = max(span * 0.025, (high_v - med) / max(0.25, abs(t_high)))
 
     # Construct PCHIP monotone interpolator inside [low_v, high_v]
     interp = PchipInterpolator(np.array(vs), np.array(qs))
     raw = np.zeros(n, dtype=float)
     for i, x in enumerate(xaxis):
         if x < low_v:
-            # Smooth Gaussian left tail anchored continuously at (low_v, low_q)
-            z_anchor = float(norm.ppf(low_q))
-            raw[i] = float(norm.cdf(z_anchor - (low_v - x) / sigma_low))
+            # Smooth fat-tailed Student-t left tail anchored continuously at (low_v, low_q)
+            raw[i] = float(student_t.cdf(t_low - (low_v - x) / scale_low, df=df))
         elif x > high_v:
-            # Smooth Gaussian right tail anchored continuously at (high_v, high_q)
-            z_anchor = float(norm.ppf(high_q))
-            raw[i] = float(norm.cdf(z_anchor + (x - high_v) / sigma_high))
+            # Smooth fat-tailed Student-t right tail anchored continuously at (high_v, high_q)
+            raw[i] = float(student_t.cdf(t_high + (x - high_v) / scale_high, df=df))
         else:
             raw[i] = float(interp(x))
 
@@ -454,6 +460,7 @@ def build_cdf_from_quantiles(
         raw.tolist(),
         open_lower_bound=scaling.open_lower_bound,
         open_upper_bound=scaling.open_upper_bound,
+        uniform_floor=uniform_floor,
     )
 
 

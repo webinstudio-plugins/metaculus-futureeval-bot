@@ -1312,6 +1312,53 @@ class TestAccuracyV2AndLiveBugFixes(unittest.TestCase):
         self.assertIn("polymarket_mc", src)
         self.assertGreater(mc_probs["Democratic Party"], mc_probs["Republican Party"])
 
+    def test_gemini_v3_header_thought_filter_free_tier_and_retry(self) -> None:
+        cfg = BotConfig(gemini_api_key="dummy-key", gemini_free_tier=True)
+        forecaster = EnsembleForecaster(cfg)
+
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_429.text = '{"error": {"code": 429, "message": "Rate limit exceeded per minute"}}'
+        resp_429.headers = {}
+
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "internal chain of thought {"},
+                            {"text": '{"probability": 0.68, "reasoning": "Base rate + live evidence"}'},
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 40},
+        }
+
+        with (
+            patch.object(forecaster.llm_router.session, "post", side_effect=[resp_429, resp_200]) as mock_post,
+            patch("bot.forecaster.time.sleep") as mock_sleep,
+        ):
+            text, in_tok, out_tok, cost = forecaster.llm_router.call_json(
+                provider="gemini",
+                model="gemini-3-flash-preview",
+                system_prompt="sys",
+                user_prompt="usr",
+            )
+
+        self.assertEqual(mock_post.call_count, 2)
+        mock_sleep.assert_called()
+        call_kwargs = mock_post.call_args.kwargs
+        self.assertEqual(call_kwargs["headers"]["x-goog-api-key"], "dummy-key")
+        self.assertEqual(call_kwargs["json"]["generationConfig"]["responseMimeType"], "application/json")
+        self.assertEqual(in_tok, 120)
+        self.assertEqual(out_tok, 40)
+        self.assertEqual(cost, 0.0)
+        parsed = extract_json_object(text)
+        self.assertEqual(parsed["probability"], 0.68)
+
 
 if __name__ == "__main__":
     unittest.main()

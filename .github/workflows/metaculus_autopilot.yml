@@ -71,6 +71,8 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_FREE_TIER: ${{ vars.GEMINI_FREE_TIER || '1' }}
+          ENSEMBLE_MODELS: ${{ vars.ENSEMBLE_MODELS || 'gemini:gemini-3-flash-preview,gemini:gemini-3.1-flash-lite' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GITHUB_MODELS_TOKEN: ${{ secrets.GITHUB_MODELS_TOKEN }}
           GITHUB_MODELS_ENSEMBLE: ${{ vars.GITHUB_MODELS_ENSEMBLE || 'openai/gpt-4.1,openai/gpt-4o-mini' }}

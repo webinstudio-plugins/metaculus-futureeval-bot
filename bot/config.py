@@ -116,6 +116,9 @@ MODEL_PRICING_PER_1M: Dict[str, Dict[str, float]] = {
     "claude-sonnet-4-20250514": {"input": 3.00, "output": 15.00},
     "gemini-2.5-flash": {"input": 0.15, "output": 0.60},
     "gemini-2.5-pro": {"input": 1.25, "output": 10.00},
+    "gemini-3-flash-preview": {"input": 0.15, "output": 0.60},
+    "gemini-3.1-flash-lite": {"input": 0.05, "output": 0.20},
+    "gemini-3.8-flash": {"input": 0.15, "output": 0.60},
     "default": {"input": 1.50, "output": 6.00},
 }
 
@@ -166,7 +169,10 @@ class BotConfig:
     anthropic_model: str = field(
         default_factory=lambda: os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514").strip()
     )
-    gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip())
+    gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip())
+    gemini_free_tier: bool = field(
+        default_factory=lambda: os.getenv("GEMINI_FREE_TIER", "0").strip().lower() in ("1", "true", "yes")
+    )
     github_models_base_url: str = field(
         default_factory=lambda: os.getenv("GITHUB_MODELS_BASE_URL", "https://models.github.ai/inference").rstrip("/")
     )

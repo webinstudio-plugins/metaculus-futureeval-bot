@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -75,6 +76,7 @@ class LLMProviderRouter:
     def __init__(self, config: BotConfig) -> None:
         self.config = config
         self.session = requests.Session()
+        self._gemini_last_call: Dict[str, float] = {}
 
     def call_json(
         self,
@@ -210,42 +212,6 @@ class LLMProviderRouter:
         out_tok = int(usage.get("output_tokens") or len(text) // 4)
         return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
 
-    def _call_github_models(
-        self,
-        model: str,
-        system_prompt: str,
-        user_prompt: str,
-    ) -> Tuple[str, int, int, float]:
-        if not self.config.github_models_token:
-            raise RuntimeError("Missing GITHUB_MODELS_TOKEN")
-        url = f"{self.config.github_models_base_url}/chat/completions"
-        resp = self.session.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {self.config.github_models_token}",
-                "Content-Type": "application/json",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            json={
-                "model": model,
-                "temperature": 0.2,
-                "max_tokens": 900,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-            timeout=45.0,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        text = data["choices"][0]["message"]["content"]
-        usage = data.get("usage") or {}
-        in_tok = int(usage.get("prompt_tokens") or len(user_prompt) // 4)
-        out_tok = int(usage.get("completion_tokens") or len(text) // 4)
-        return text, in_tok, out_tok, 0.0
-
     def _call_gemini(
         self,
         model: str,
@@ -254,62 +220,71 @@ class LLMProviderRouter:
     ) -> Tuple[str, int, int, float]:
         if not self.config.gemini_api_key:
             raise RuntimeError("Missing GEMINI_API_KEY")
+        # Free-tier polite pacing per model: flash-lite (15 RPM -> 4.2s), flash/pro (5 RPM -> 12.5s)
+        min_gap = 4.2 if "lite" in model.lower() else 12.5
+        if self.config.gemini_free_tier:
+            last_ts = self._gemini_last_call.get(model)
+            if last_ts is not None:
+                wait_s = min_gap - (time.monotonic() - last_ts)
+                if wait_s > 0:
+                    time.sleep(wait_s)
+
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        resp = self.session.post(
-            url,
-            params={"key": self.config.gemini_api_key},
-            json={
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"parts": [{"text": user_prompt}]}],
-                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900},
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 2500,
+                "responseMimeType": "application/json",
             },
-            timeout=45.0,
-        )
-        resp.raise_for_status()
+        }
+        headers = {
+            "x-goog-api-key": self.config.gemini_api_key,
+            "Content-Type": "application/json",
+        }
+
+        resp = None
+        for attempt in range(3):
+            self._gemini_last_call[model] = time.monotonic()
+            resp = self.session.post(url, headers=headers, json=payload, timeout=60.0)
+            if resp.status_code in (429, 500, 503):
+                body_low = (resp.text or "").lower()
+                # Daily quota exhaustion or zero-quota model: fail fast so next ensemble model handles it
+                if resp.status_code == 429 and (
+                    "perday" in body_low or "daily" in body_low or "limit: 0" in body_low
+                ):
+                    resp.raise_for_status()
+                if attempt < 2:
+                    retry_after = 0.0
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", "0") or 0.0)
+                    except ValueError:
+                        retry_after = 0.0
+                    sleep_s = max(retry_after, (10.0 if resp.status_code == 429 else 4.0) * (attempt + 1))
+                    logger.warning(
+                        "Gemini %s HTTP %s (attempt %d/3); sleeping %.1fs before retry.",
+                        model,
+                        resp.status_code,
+                        attempt + 1,
+                        sleep_s,
+                    )
+                    time.sleep(sleep_s)
+                    continue
+            resp.raise_for_status()
+            break
+
+        assert resp is not None
         data = resp.json()
         cand = (data.get("candidates") or [{}])[0]
         parts = (cand.get("content") or {}).get("parts") or []
-        text = "\n".join(p.get("text", "") for p in parts)
+        non_thought = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+        text = "\n".join(non_thought) if non_thought else "\n".join(p.get("text", "") for p in parts)
         meta = data.get("usageMetadata") or {}
         in_tok = int(meta.get("promptTokenCount") or len(user_prompt) // 4)
         out_tok = int(meta.get("candidatesTokenCount") or len(text) // 4)
-        return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
-
-    def _call_github_models(
-        self,
-        model: str,
-        system_prompt: str,
-        user_prompt: str,
-    ) -> Tuple[str, int, int, float]:
-        if not self.config.github_models_token:
-            raise RuntimeError("Missing GITHUB_MODELS_TOKEN")
-        url = f"{self.config.github_models_base_url}/chat/completions"
-        resp = self.session.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {self.config.github_models_token}",
-                "Content-Type": "application/json",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            json={
-                "model": model,
-                "temperature": 0.2,
-                "max_tokens": 900,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-            timeout=45.0,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        text = data["choices"][0]["message"]["content"]
-        usage = data.get("usage") or {}
-        in_tok = int(usage.get("prompt_tokens") or len(user_prompt) // 4)
-        out_tok = int(usage.get("completion_tokens") or len(text) // 4)
-        return text, in_tok, out_tok, 0.0
+        cost = 0.0 if self.config.gemini_free_tier else estimate_token_cost_usd(model, in_tok, out_tok)
+        return text, in_tok, out_tok, cost
 
 
 class StatisticalFallbackModel:

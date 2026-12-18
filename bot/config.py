@@ -130,6 +130,7 @@ class BotConfig:
     anthropic_api_key: str = field(default_factory=lambda: os.getenv("ANTHROPIC_API_KEY", "").strip())
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
     openrouter_api_key: str = field(default_factory=lambda: os.getenv("OPENROUTER_API_KEY", "").strip())
+    github_models_token: str = field(default_factory=lambda: os.getenv("GITHUB_MODELS_TOKEN", "").strip())
 
     # Calibration & scoring parameters
     extremize_alpha: float = field(default_factory=lambda: float(os.getenv("EXTREMIZE_ALPHA", "1.18")))
@@ -166,6 +167,12 @@ class BotConfig:
         default_factory=lambda: os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514").strip()
     )
     gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip())
+    github_models_base_url: str = field(
+        default_factory=lambda: os.getenv("GITHUB_MODELS_BASE_URL", "https://models.github.ai/inference").rstrip("/")
+    )
+    github_models_ensemble: str = field(
+        default_factory=lambda: os.getenv("GITHUB_MODELS_ENSEMBLE", "openai/gpt-4.1,openai/gpt-4o-mini").strip()
+    )
 
     # Guardrails
     max_usd_per_run: float = field(default_factory=lambda: float(os.getenv("MAX_USD_PER_RUN", "2.00")))
@@ -184,6 +191,7 @@ class BotConfig:
             "anthropic": bool(self.anthropic_api_key),
             "gemini": bool(self.gemini_api_key),
             "openrouter": bool(self.openrouter_api_key),
+            "github_models": bool(self.github_models_token),
         }.get(prov, False)
 
     @property
@@ -215,4 +223,9 @@ class BotConfig:
             specs.append(("gemini", self.gemini_model or "gemini-2.5-flash"))
         if self.openrouter_api_key and not specs:
             specs.append(("openrouter", "openai/gpt-4o-mini"))
+        if self.github_models_token and not specs:
+            for mod in self.github_models_ensemble.split(","):
+                mod_clean = mod.strip()
+                if mod_clean:
+                    specs.append(("github_models", mod_clean))
         return specs

@@ -734,6 +734,20 @@ class TestExternalMarketConsensus(unittest.TestCase):
             providers = [p for p, _ in cfg_multi.configured_llm_specs()]
             self.assertEqual(providers, ["openai", "anthropic", "gemini"])
 
+            cfg_ghm = BotConfig(
+                openai_api_key="",
+                anthropic_api_key="",
+                gemini_api_key="",
+                openrouter_api_key="",
+                github_models_token="ghs_test_token",
+                github_models_ensemble="openai/gpt-4.1,openai/gpt-4o-mini",
+            )
+            self.assertTrue(cfg_ghm.has_llm_credentials)
+            self.assertEqual(
+                cfg_ghm.configured_llm_specs(),
+                [("github_models", "openai/gpt-4.1"), ("github_models", "openai/gpt-4o-mini")],
+            )
+
 
 class TestPreFlightUpgrades(unittest.TestCase):
     """Tests for MiniBench dynamic discovery, Kalshi v2 schema, strict CDF math, quant signals, and MC markets."""

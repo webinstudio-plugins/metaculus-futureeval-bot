@@ -101,6 +101,8 @@ class LLMProviderRouter:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
             )
+        if provider == "github_models":
+            return self._call_github_models(model, system_prompt, user_prompt)
         if provider == "anthropic":
             return self._call_anthropic(model, system_prompt, user_prompt)
         if provider == "gemini":
@@ -139,6 +141,42 @@ class LLMProviderRouter:
         out_tok = int(usage.get("completion_tokens") or len(text) // 4)
         return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
 
+    def _call_github_models(
+        self,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int, float]:
+        if not self.config.github_models_token:
+            raise RuntimeError("Missing GITHUB_MODELS_TOKEN")
+        url = f"{self.config.github_models_base_url}/chat/completions"
+        resp = self.session.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.config.github_models_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={
+                "model": model,
+                "temperature": 0.2,
+                "max_tokens": 900,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            timeout=45.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or len(user_prompt) // 4)
+        out_tok = int(usage.get("completion_tokens") or len(text) // 4)
+        return text, in_tok, out_tok, 0.0
+
     def _call_anthropic(
         self,
         model: str,
@@ -172,6 +210,42 @@ class LLMProviderRouter:
         out_tok = int(usage.get("output_tokens") or len(text) // 4)
         return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
 
+    def _call_github_models(
+        self,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int, float]:
+        if not self.config.github_models_token:
+            raise RuntimeError("Missing GITHUB_MODELS_TOKEN")
+        url = f"{self.config.github_models_base_url}/chat/completions"
+        resp = self.session.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.config.github_models_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={
+                "model": model,
+                "temperature": 0.2,
+                "max_tokens": 900,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            timeout=45.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or len(user_prompt) // 4)
+        out_tok = int(usage.get("completion_tokens") or len(text) // 4)
+        return text, in_tok, out_tok, 0.0
+
     def _call_gemini(
         self,
         model: str,
@@ -200,6 +274,42 @@ class LLMProviderRouter:
         in_tok = int(meta.get("promptTokenCount") or len(user_prompt) // 4)
         out_tok = int(meta.get("candidatesTokenCount") or len(text) // 4)
         return text, in_tok, out_tok, estimate_token_cost_usd(model, in_tok, out_tok)
+
+    def _call_github_models(
+        self,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int, float]:
+        if not self.config.github_models_token:
+            raise RuntimeError("Missing GITHUB_MODELS_TOKEN")
+        url = f"{self.config.github_models_base_url}/chat/completions"
+        resp = self.session.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.config.github_models_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={
+                "model": model,
+                "temperature": 0.2,
+                "max_tokens": 900,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            timeout=45.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        in_tok = int(usage.get("prompt_tokens") or len(user_prompt) // 4)
+        out_tok = int(usage.get("completion_tokens") or len(text) // 4)
+        return text, in_tok, out_tok, 0.0
 
 
 class StatisticalFallbackModel:
@@ -718,7 +828,7 @@ class EnsembleForecaster:
             weights = [c.weight for c in all_components if c.binary_prob is not None]
             # Signal-aware extremizing: NEVER over-sharpen a standalone weak base-rate prior!
             informative_providers = {
-                "openai", "anthropic", "gemini", "openrouter",
+                "openai", "anthropic", "gemini", "openrouter", "github_models",
                 "prediction_markets", "quant_market_data",
             }
             n_informative = sum(

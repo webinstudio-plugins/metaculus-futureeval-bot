@@ -35,6 +35,7 @@ on:
 
 permissions:
   contents: read
+  models: read
 
 concurrency:
   group: metaculus-autopilot
@@ -71,6 +72,8 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_MODELS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_MODELS_ENSEMBLE: ${{ vars.GITHUB_MODELS_ENSEMBLE || 'openai/gpt-4.1,openai/gpt-4o-mini' }}
           MAX_USD_PER_RUN: ${{ vars.MAX_USD_PER_RUN || '2.00' }}
           EXTREMIZE_ALPHA: ${{ vars.EXTREMIZE_ALPHA || '1.18' }}
         run: |

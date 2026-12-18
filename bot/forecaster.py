@@ -230,14 +230,17 @@ class LLMProviderRouter:
                     time.sleep(wait_s)
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        gen_cfg: Dict[str, Any] = {
+            "temperature": 0.2,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+        }
+        if "lite" not in model.lower():
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 1024}
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"parts": [{"text": user_prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": 2500,
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": gen_cfg,
         }
         headers = {
             "x-goog-api-key": self.config.gemini_api_key,
